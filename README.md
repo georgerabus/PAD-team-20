@@ -1710,6 +1710,14 @@ Run it from the host instead and the client story still runs against
 `http://127.0.0.1:8080`, but those five requests cannot reach the services
 and fail, along with the assertions that depend on them.
 
+For Lab 5 it also checks that the reads which change by themselves (a
+player's profile, progression and friends, a shift's state and its current
+applicant) answer `Cache-Control: no-store` and `X-Cache: MISS`, so the
+Gateway's cache never serves them; that **Current applicant** reads the door
+again, about once a second, while the applicant's saga is still running and
+**Next applicant** answered `applicantId: null`; and, in **Ids that are not
+UUIDs**, that Player and Session refuse such an id with `400 INVALID_ID`.
+
 Its **The Message Broker** folder checks the broker itself: who is registered and for which topics, what the broker is carrying,
 whether anything has been given up on as a dead letter, and both envelope
 kinds sent by hand — a `CreateApplicant` request that comes back with an
