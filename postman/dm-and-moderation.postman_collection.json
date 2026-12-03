@@ -1675,7 +1675,7 @@
     },
     {
       "name": "7. The Gateway's cache",
-      "description": "Lab 5. The Gateway keeps GET answers in three Valkey nodes, sharded by its own consistent-hashing ring, and says X-Cache: HIT or MISS on every GET. A read is kept per caller for its max-age or 30 seconds, unless the service marks it Cache-Control: no-store; any write to a service answered 2xx invalidates every entry kept for it. See the CPR README, \"Cache\".",
+      "description": "Lab 5. The Gateway keeps GET answers in three Valkey nodes, sharded by its own consistent-hashing ring, and says X-Cache: HIT or MISS on every GET. A read is kept per caller for its max-age or 30 seconds, unless the service marks it Cache-Control: no-store; any write to a service answered 2xx invalidates every entry kept for it. Discord DMs marks its channel list and history no-store; Moderation's decision reads stay cacheable. See the CPR README, \"Cache\".",
       "item": [
         {
           "name": "A cacheable read: the team",
@@ -1841,6 +1841,164 @@
               }
             ],
             "url": "{{gatewayBaseUrl}}/dm/channels/{{generalChannelId}}/messages?limit=5"
+          }
+        },
+        {
+          "name": "Discord DMs' channel list is never kept (no-store)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "// Which channels a player sees follows their channel access in Session, which changes without passing the Gateway.",
+                  "pm.test('marked no-store, through the broker', () => pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store'));",
+                  "pm.test('X-Cache: MISS', () => pm.expect(pm.response.headers.get('X-Cache')).to.eql('MISS'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{moderatorSessionToken}}"
+              }
+            ],
+            "url": "{{gatewayBaseUrl}}/dm/sessions/{{sessionId}}/channels"
+          }
+        },
+        {
+          "name": "Read again, the channel list still reaches Discord DMs",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "pm.test('X-Cache: MISS', () => pm.expect(pm.response.headers.get('X-Cache')).to.eql('MISS'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{moderatorSessionToken}}"
+              }
+            ],
+            "url": "{{gatewayBaseUrl}}/dm/sessions/{{sessionId}}/channels"
+          }
+        },
+        {
+          "name": "Moderation's decision log is cacheable",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "// Decisions never change once recorded, and a new one only comes through the Gateway, so Moderation sets no Cache-Control.",
+                  "pm.test('no no-store', () => pm.expect(pm.response.headers.get('Cache-Control') || '').to.not.include('no-store'));",
+                  "pm.test('says whether it came from the cache', () => pm.expect(pm.response.headers.get('X-Cache')).to.be.oneOf(['HIT', 'MISS']));",
+                  "pm.collectionVariables.set('cachedDecisionLog', pm.response.text());"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{moderatorSessionToken}}"
+              }
+            ],
+            "url": "{{gatewayBaseUrl}}/moderation/sessions/{{sessionId}}/decisions"
+          }
+        },
+        {
+          "name": "The decision log again comes from the cache",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "pm.test('X-Cache: HIT', () => pm.expect(pm.response.headers.get('X-Cache')).to.eql('HIT'));",
+                  "pm.test('the same answer', () => pm.expect(pm.response.text()).to.eql(pm.collectionVariables.get('cachedDecisionLog')));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{moderatorSessionToken}}"
+              }
+            ],
+            "url": "{{gatewayBaseUrl}}/moderation/sessions/{{sessionId}}/decisions"
+          }
+        },
+        {
+          "name": "One decision is cacheable",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "pm.test('says whether it came from the cache', () => pm.expect(pm.response.headers.get('X-Cache')).to.be.oneOf(['HIT', 'MISS']));",
+                  "pm.collectionVariables.set('cachedDecision', pm.response.text());"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{moderatorSessionToken}}"
+              }
+            ],
+            "url": "{{gatewayBaseUrl}}/moderation/decisions/{{decisionId}}"
+          }
+        },
+        {
+          "name": "The decision again comes from the cache",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "pm.test('X-Cache: HIT', () => pm.expect(pm.response.headers.get('X-Cache')).to.eql('HIT'));",
+                  "pm.test('the same decision', () => pm.expect(pm.response.text()).to.eql(pm.collectionVariables.get('cachedDecision')));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{moderatorSessionToken}}"
+              }
+            ],
+            "url": "{{gatewayBaseUrl}}/moderation/decisions/{{decisionId}}"
           }
         },
         {
