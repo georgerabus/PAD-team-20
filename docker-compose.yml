@@ -398,7 +398,7 @@ services:
     networks: [dm, dcs]
 
   dm-service:
-    image: ${DM_IMAGE:-augustinploteanu/pad-dm-service:5.0.0-rc.1}
+    image: ${DM_IMAGE:-augustinploteanu/pad-dm-service:5.0.0}
     depends_on:
       dm-db:
         condition: service_healthy
@@ -481,7 +481,7 @@ services:
     networks: [moderation, dcs]
 
   moderation-service:
-    image: ${MODERATION_IMAGE:-augustinploteanu/pad-moderation-service:5.0.0-rc.1}
+    image: ${MODERATION_IMAGE:-augustinploteanu/pad-moderation-service:5.0.0}
     depends_on:
       moderation-db:
         condition: service_healthy
