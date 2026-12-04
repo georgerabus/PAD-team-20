@@ -15,12 +15,107 @@
 #        openssl genrsa -out keys/session/private.pem 2048
 #        openssl rsa -in keys/session/private.pem -pubout -out keys/session/public.pem
 #
-# Database schemas live in db/<service>/ and run on the first start of an
-# empty volume.
+# Database schemas live in db/<service>/ and run once, when a database's
+# cluster is created.
 
 name: pad-team-20
 
+# Every database is a cluster of three PostgreSQL 17 nodes run by Patroni (one
+# primary, two replicas), which elect the primary through the three etcd nodes
+# below, shared by every cluster. The database host name a service already
+# uses belongs to an HAProxy in front of its cluster. See docker/postgres-ha/
+# and the CPR README, "Replicated databases".
+x-postgres-ha-node: &postgres-ha-node
+  image: ${POSTGRES_HA_IMAGE:-georgerabus/pad-postgres-ha:1.0.1}
+  depends_on: [etcd-1, etcd-2, etcd-3]
+  healthcheck:
+    test: [CMD, pg_isready, -h, 127.0.0.1, -p, "5432"]
+    # The first start creates the cluster: initdb, then each replica copies the primary.
+    start_period: 300s
+    interval: 3s
+    timeout: 3s
+    retries: 20
+  restart: unless-stopped
+
+x-postgres-ha-proxy: &postgres-ha-proxy
+  image: ${POSTGRES_HA_IMAGE:-georgerabus/pad-postgres-ha:1.0.1}
+  entrypoint: [haproxy, -db, -f, /etc/haproxy/pad.cfg]
+  # Healthy once the primary answers through it, in the service's database.
+  healthcheck:
+    test: [CMD, psql, -h, 127.0.0.1, -X, -Atc, "select 1"]
+    start_period: 300s
+    interval: 3s
+    timeout: 3s
+    retries: 20
+  restart: unless-stopped
+
+x-etcd: &etcd
+  image: ${ETCD_IMAGE:-quay.io/coreos/etcd:v3.6.16}
+  networks: [dcs]
+  healthcheck:
+    test: [CMD, etcdctl, endpoint, health]
+    interval: 3s
+    timeout: 3s
+    retries: 20
+  restart: unless-stopped
+
+x-etcd-environment: &etcd-environment
+  ETCD_DATA_DIR: /etcd-data
+  ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+  ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+  ETCD_INITIAL_CLUSTER: etcd-1=http://etcd-1:2380,etcd-2=http://etcd-2:2380,etcd-3=http://etcd-3:2380
+  ETCD_INITIAL_CLUSTER_STATE: new
+  ETCD_INITIAL_CLUSTER_TOKEN: pad-team-20
+
+# The Gateway's cache: three Valkey nodes, which the Gateway shards itself by a
+# consistent-hashing ring. They keep nothing on disk (/data is a tmpfs, so no
+# volume is left behind either) and evict the least recently used keys when
+# full: losing a node loses only cache. Only the Gateway reaches them, on the
+# cache network. See the CPR README, "Cache".
+x-valkey: &valkey
+  image: ${VALKEY_IMAGE:-valkey/valkey:8.1.4-alpine}
+  command: [valkey-server, --save, "", --appendonly, "no", --maxmemory, 64mb, --maxmemory-policy, allkeys-lru]
+  tmpfs: [/data]
+  networks: [cache]
+  healthcheck:
+    test: [CMD, valkey-cli, ping]
+    interval: 5s
+    timeout: 3s
+    retries: 5
+  restart: unless-stopped
+
 services:
+  # ---- etcd: where every Patroni cluster keeps its leader lock ----
+  etcd-1:
+    <<: *etcd
+    environment:
+      <<: *etcd-environment
+      ETCD_NAME: etcd-1
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd-1:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd-1:2380
+    volumes: [etcd-1-data:/etcd-data]
+  etcd-2:
+    <<: *etcd
+    environment:
+      <<: *etcd-environment
+      ETCD_NAME: etcd-2
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd-2:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd-2:2380
+    volumes: [etcd-2-data:/etcd-data]
+  etcd-3:
+    <<: *etcd
+    environment:
+      <<: *etcd-environment
+      ETCD_NAME: etcd-3
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd-3:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd-3:2380
+    volumes: [etcd-3-data:/etcd-data]
+
+  # ---- Valkey: the Gateway's cache ----
+  valkey-1: *valkey
+  valkey-2: *valkey
+  valkey-3: *valkey
+
   gateway:
     image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE to a published Gateway repository:tag}
     environment:
@@ -39,8 +134,10 @@ services:
       DM_PUBLIC_WS_BASE_URL: ${DM_PUBLIC_WS_BASE_URL:-ws://127.0.0.1:${DM_WS_PORT:-3002}}
       REQUEST_TIMEOUT_SECONDS: ${GATEWAY_REQUEST_TIMEOUT_SECONDS:-10}
       MAX_CONCURRENT_REQUESTS: ${GATEWAY_MAX_CONCURRENT_REQUESTS:-100}
-      MAX_CONCURRENT_INTERNAL_REQUESTS: ${GATEWAY_MAX_CONCURRENT_INTERNAL_REQUESTS:-100}
       SERVICE_DISCOVERY_URL: http://service-discovery:8000
+      # The cache. The Gateway does not wait for these nodes: one that does not
+      # answer only leaves its ring, and requests go to the services.
+      VALKEY_NODES: valkey-1:6379,valkey-2:6379,valkey-3:6379
       # GET /logs on the public port is the whole system's log, read from
       # Loki. It takes this operator token in X-Logs-Token rather than a
       # player's: the lines carry what no player may see, such as which
@@ -55,7 +152,7 @@ services:
       - ${PAD_KEYS_DIR:-./keys}/session/public.pem:/app/keys/session-public.pem:ro
     ports:
       - "127.0.0.1:${GATEWAY_HTTP_PORT:-8080}:8000"
-    networks: [backend]
+    networks: [backend, cache]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/up', timeout=2)"]
       interval: 3s
@@ -97,7 +194,7 @@ services:
   # registers itself with Service Discovery and retries until it answers, so
   # it needs no start order.
   broker:
-    image: ${BROKER_IMAGE:-georgerabus/pad-message-broker:4.0.0}
+    image: ${BROKER_IMAGE:-georgerabus/pad-message-broker:5.0.0}
     environment:
       SERVICE_DISCOVERY_URL: http://service-discovery:8000
       MAX_CONCURRENT_REQUESTS: ${BROKER_MAX_CONCURRENT_REQUESTS:-100}
@@ -122,27 +219,40 @@ services:
     restart: unless-stopped
 
   # ---- Player Service ----
+  # player-db is the HAProxy in front of the player-db-1..3 cluster: 5432 the primary, 5433 the replicas.
   player-db:
-    image: postgres:17
+    <<: *postgres-ha-proxy
+    depends_on: [player-db-1, player-db-2, player-db-3]
     environment:
-      POSTGRES_DB: player
-      POSTGRES_USER: player
-      POSTGRES_PASSWORD: ${PLAYER_DB_PASSWORD:?set PLAYER_DB_PASSWORD in .env}
-    volumes:
-      - player-db-data:/var/lib/postgresql/data
-      - ./db/player:/docker-entrypoint-initdb.d:ro
+      CLUSTER: player-db
+      PGUSER: player
+      PGDATABASE: player
+      PGPASSWORD: ${PLAYER_DB_PASSWORD:?set PLAYER_DB_PASSWORD in .env}
     networks: [player]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U player -d player"]
-      # Fresh-volume initialization can still be finishing its final checkpoint.
-      start_period: 60s
-      interval: 2s
-      timeout: 3s
-      retries: 20
-    restart: unless-stopped
+  player-db-1:
+    <<: *postgres-ha-node
+    environment: &player-db-node
+      PATRONI_SCOPE: player-db
+      PATRONI_SUPERUSER_USERNAME: player
+      PATRONI_SUPERUSER_PASSWORD: ${PLAYER_DB_PASSWORD:?set PLAYER_DB_PASSWORD in .env}
+      POSTGRES_DB: player
+      ETL_DB_PASSWORD: ${ETL_DB_PASSWORD:?set ETL_DB_PASSWORD in .env}
+      PATRONI_NAME: player-db-1
+    volumes: [player-db-1-data:/var/lib/postgresql/data, ./db/player:/docker-entrypoint-initdb.d:ro]
+    networks: [player, dcs]
+  player-db-2:
+    <<: *postgres-ha-node
+    environment: {<<: *player-db-node, PATRONI_NAME: player-db-2}
+    volumes: [player-db-2-data:/var/lib/postgresql/data, ./db/player:/docker-entrypoint-initdb.d:ro]
+    networks: [player, dcs]
+  player-db-3:
+    <<: *postgres-ha-node
+    environment: {<<: *player-db-node, PATRONI_NAME: player-db-3}
+    volumes: [player-db-3-data:/var/lib/postgresql/data, ./db/player:/docker-entrypoint-initdb.d:ro]
+    networks: [player, dcs]
 
   player:
-    image: ${PLAYER_IMAGE:-catalinasiminiuc/pad-player-service:4.0.0}
+    image: ${PLAYER_IMAGE:-catalinasiminiuc/pad-player-service:5.0.0}
     depends_on:
       player-db:
         condition: service_healthy
@@ -150,7 +260,6 @@ services:
       PORT: 3000
       JWT_PRIVATE_KEY_PATH: /app/keys/private.pem
       JWT_PUBLIC_KEY_PATH: /app/keys/public.pem
-      SESSION_BASE_URL: http://gateway:8001/session
       # Every replica registers here on startup as http://$HOSTNAME:3000.
       SERVICE_DISCOVERY_URL: http://service-discovery:8000
       # Where spans go: Tempo, started with the monitoring profile. Empty, trace
@@ -175,26 +284,40 @@ services:
     restart: unless-stopped
 
   # ---- Server Moderation Session Service ----
+  # session-db is the HAProxy in front of the session-db-1..3 cluster: 5432 the primary, 5433 the replicas.
   session-db:
-    image: postgres:17
+    <<: *postgres-ha-proxy
+    depends_on: [session-db-1, session-db-2, session-db-3]
     environment:
-      POSTGRES_DB: session
-      POSTGRES_USER: session
-      POSTGRES_PASSWORD: ${SESSION_DB_PASSWORD:?set SESSION_DB_PASSWORD in .env}
-    volumes:
-      - session-db-data:/var/lib/postgresql/data
-      - ./db/session:/docker-entrypoint-initdb.d:ro
+      CLUSTER: session-db
+      PGUSER: session
+      PGDATABASE: session
+      PGPASSWORD: ${SESSION_DB_PASSWORD:?set SESSION_DB_PASSWORD in .env}
     networks: [session]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U session -d session"]
-      start_period: 60s
-      interval: 2s
-      timeout: 3s
-      retries: 20
-    restart: unless-stopped
+  session-db-1:
+    <<: *postgres-ha-node
+    environment: &session-db-node
+      PATRONI_SCOPE: session-db
+      PATRONI_SUPERUSER_USERNAME: session
+      PATRONI_SUPERUSER_PASSWORD: ${SESSION_DB_PASSWORD:?set SESSION_DB_PASSWORD in .env}
+      POSTGRES_DB: session
+      ETL_DB_PASSWORD: ${ETL_DB_PASSWORD:?set ETL_DB_PASSWORD in .env}
+      PATRONI_NAME: session-db-1
+    volumes: [session-db-1-data:/var/lib/postgresql/data, ./db/session:/docker-entrypoint-initdb.d:ro]
+    networks: [session, dcs]
+  session-db-2:
+    <<: *postgres-ha-node
+    environment: {<<: *session-db-node, PATRONI_NAME: session-db-2}
+    volumes: [session-db-2-data:/var/lib/postgresql/data, ./db/session:/docker-entrypoint-initdb.d:ro]
+    networks: [session, dcs]
+  session-db-3:
+    <<: *postgres-ha-node
+    environment: {<<: *session-db-node, PATRONI_NAME: session-db-3}
+    volumes: [session-db-3-data:/var/lib/postgresql/data, ./db/session:/docker-entrypoint-initdb.d:ro]
+    networks: [session, dcs]
 
   session:
-    image: ${SESSION_IMAGE:-catalinasiminiuc/pad-server-moderation-session-service:4.0.0}
+    image: ${SESSION_IMAGE:-catalinasiminiuc/pad-server-moderation-session-service:5.0.0}
     depends_on:
       session-db:
         condition: service_healthy
@@ -207,23 +330,11 @@ services:
       WS_PORT: 3011
       SESSION_JWT_PRIVATE_KEY_PATH: /app/keys/private.pem
       SESSION_JWT_PUBLIC_KEY_PATH: /app/keys/public.pem
-      # The services Session calls, through the Gateway's internal listener.
-      # Marked internal in the contract, so reachable there only. None of the
-      # four is read any more: Applicant is asked through the broker,
-      # Moderation and Server Rules over gRPC through it. They stay until the
-      # routes are removed from the Gateway, so that setting the transport
-      # below back to `http` is enough to fall back.
-      PLAYER_BASE_URL: http://gateway:8001/player
-      APPLICANT_BASE_URL: http://gateway:8001/applicant
-      SERVER_RULES_BASE_URL: http://gateway:8001/rules
-      MODERATION_BASE_URL: http://gateway:8001/moderation
-      # How Session calls Server Rules: `grpc` for
-      # /pad.rules.v1.Rules/CreateRuleSet through the broker, or `http` for
-      # SERVER_RULES_BASE_URL above. Verified over gRPC on 2026-11-13 — a
-      # shift opened on rule set 16174, well inside the 4s deadline — so gRPC
-      # is the default now, and `http` is what to set if the broker or Server
-      # Rules has to be taken out of the path.
-      SERVER_RULES_TRANSPORT: ${SERVER_RULES_TRANSPORT:-grpc}
+      # No setting names another service: from 4.0.1 on, everything Session
+      # calls goes through the Message Broker (Applicant and Player by message,
+      # Server Rules and Moderation over gRPC), at its default address, and
+      # the Gateway has no internal port any more. From 5.0.0 on it
+      # also follows Applicant's sagas there, on GET /sagas/{id}.
       # Every replica registers here on startup as http://$HOSTNAME:3001.
       SERVICE_DISCOVERY_URL: http://service-discovery:8000
       # Where spans go: Tempo, started with the monitoring profile. Empty, trace
@@ -254,26 +365,40 @@ services:
     restart: unless-stopped
 
   # ---- Discord DMs Service ----
+  # dm-db is the HAProxy in front of the dm-db-1..3 cluster: 5432 the primary, 5433 the replicas.
   dm-db:
-    image: postgres:17
+    <<: *postgres-ha-proxy
+    depends_on: [dm-db-1, dm-db-2, dm-db-3]
     environment:
-      POSTGRES_DB: dm
-      POSTGRES_USER: dm
-      POSTGRES_PASSWORD: ${DM_DB_PASSWORD:?set DM_DB_PASSWORD in .env}
-    volumes:
-      - dm-db-data:/var/lib/postgresql/data
-      - ./db/dm:/docker-entrypoint-initdb.d:ro
+      CLUSTER: dm-db
+      PGUSER: dm
+      PGDATABASE: dm
+      PGPASSWORD: ${DM_DB_PASSWORD:?set DM_DB_PASSWORD in .env}
     networks: [dm]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U dm -d dm"]
-      start_period: 60s
-      interval: 2s
-      timeout: 3s
-      retries: 20
-    restart: unless-stopped
+  dm-db-1:
+    <<: *postgres-ha-node
+    environment: &dm-db-node
+      PATRONI_SCOPE: dm-db
+      PATRONI_SUPERUSER_USERNAME: dm
+      PATRONI_SUPERUSER_PASSWORD: ${DM_DB_PASSWORD:?set DM_DB_PASSWORD in .env}
+      POSTGRES_DB: dm
+      ETL_DB_PASSWORD: ${ETL_DB_PASSWORD:?set ETL_DB_PASSWORD in .env}
+      PATRONI_NAME: dm-db-1
+    volumes: [dm-db-1-data:/var/lib/postgresql/data, ./db/dm:/docker-entrypoint-initdb.d:ro]
+    networks: [dm, dcs]
+  dm-db-2:
+    <<: *postgres-ha-node
+    environment: {<<: *dm-db-node, PATRONI_NAME: dm-db-2}
+    volumes: [dm-db-2-data:/var/lib/postgresql/data, ./db/dm:/docker-entrypoint-initdb.d:ro]
+    networks: [dm, dcs]
+  dm-db-3:
+    <<: *postgres-ha-node
+    environment: {<<: *dm-db-node, PATRONI_NAME: dm-db-3}
+    volumes: [dm-db-3-data:/var/lib/postgresql/data, ./db/dm:/docker-entrypoint-initdb.d:ro]
+    networks: [dm, dcs]
 
   dm-service:
-    image: ${DM_IMAGE:-augustinploteanu/pad-dm-service:4.5.0}
+    image: ${DM_IMAGE:-augustinploteanu/pad-dm-service:5.0.0}
     depends_on:
       dm-db:
         condition: service_healthy
@@ -289,26 +414,14 @@ services:
       DB_USER: dm
       DB_PASSWORD: ${DM_DB_PASSWORD:?set DM_DB_PASSWORD in .env}
       SESSION_JWT_PUBLIC_KEY_PATH: /app/keys/session-public.pem
-      SESSION_URL: http://gateway:8001/session
-      CREDENTIAL_URL: http://gateway:8001/credential
-      UNIVERSITY_RECORD_URL: http://gateway:8001/records
-      # Shared records are read with University Record's
-      # /pad.records.v1.Records/GetRecord through the broker instead of the
-      # REST call above. Needs a University Record image from 4.0.0-rc.1 on.
-      # DM_RECORDS_GRPC_ADDRESS overrides the address; set it empty to fall
-      # back to REST.
+      # Every call to another service goes through the broker over gRPC:
+      # shared records (University Record's GetRecord), shared documents
+      # (Credential's GetCredential) and channel access (Session's
+      # CheckChannelAccess). The REST fallback through the Gateway's internal
+      # port went with that port; the DM_*_GRPC_ADDRESS variables still move
+      # each call to another address.
       RECORDS_GRPC_ADDRESS: ${DM_RECORDS_GRPC_ADDRESS-broker:9001}
-      # Shared documents are read with Credential's
-      # /pad.credential.v1.Credential/GetCredential through the broker instead
-      # of CREDENTIAL_URL above. Needs a Credential image from 4.0.0-rc.2 on.
-      # DM_CREDENTIAL_GRPC_ADDRESS overrides the address; set it empty to fall
-      # back to REST.
       CREDENTIAL_GRPC_ADDRESS: ${DM_CREDENTIAL_GRPC_ADDRESS-broker:9001}
-      # Channel access is checked with Session's
-      # /pad.session.v1.Session/CheckChannelAccess through the broker instead
-      # of SESSION_URL above. Needs a Session image from 4.0.0-rc.3 on.
-      # DM_SESSION_GRPC_ADDRESS overrides the address; set it empty to fall
-      # back to REST.
       SESSION_GRPC_ADDRESS: ${DM_SESSION_GRPC_ADDRESS-broker:9001}
       # Log lines go to the broker (topic logs, then Loki) on their own;
       # spans go to Tempo. See docs/logging-and-tracing.md.
@@ -335,26 +448,40 @@ services:
     restart: unless-stopped
 
   # ---- Moderation Service ----
+  # moderation-db is the HAProxy in front of the moderation-db-1..3 cluster: 5432 the primary, 5433 the replicas.
   moderation-db:
-    image: postgres:17
+    <<: *postgres-ha-proxy
+    depends_on: [moderation-db-1, moderation-db-2, moderation-db-3]
     environment:
-      POSTGRES_DB: moderation
-      POSTGRES_USER: moderation
-      POSTGRES_PASSWORD: ${MODERATION_DB_PASSWORD:?set MODERATION_DB_PASSWORD in .env}
-    volumes:
-      - moderation-db-data:/var/lib/postgresql/data
-      - ./db/moderation:/docker-entrypoint-initdb.d:ro
+      CLUSTER: moderation-db
+      PGUSER: moderation
+      PGDATABASE: moderation
+      PGPASSWORD: ${MODERATION_DB_PASSWORD:?set MODERATION_DB_PASSWORD in .env}
     networks: [moderation]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U moderation -d moderation"]
-      start_period: 60s
-      interval: 2s
-      timeout: 3s
-      retries: 20
-    restart: unless-stopped
+  moderation-db-1:
+    <<: *postgres-ha-node
+    environment: &moderation-db-node
+      PATRONI_SCOPE: moderation-db
+      PATRONI_SUPERUSER_USERNAME: moderation
+      PATRONI_SUPERUSER_PASSWORD: ${MODERATION_DB_PASSWORD:?set MODERATION_DB_PASSWORD in .env}
+      POSTGRES_DB: moderation
+      ETL_DB_PASSWORD: ${ETL_DB_PASSWORD:?set ETL_DB_PASSWORD in .env}
+      PATRONI_NAME: moderation-db-1
+    volumes: [moderation-db-1-data:/var/lib/postgresql/data, ./db/moderation:/docker-entrypoint-initdb.d:ro]
+    networks: [moderation, dcs]
+  moderation-db-2:
+    <<: *postgres-ha-node
+    environment: {<<: *moderation-db-node, PATRONI_NAME: moderation-db-2}
+    volumes: [moderation-db-2-data:/var/lib/postgresql/data, ./db/moderation:/docker-entrypoint-initdb.d:ro]
+    networks: [moderation, dcs]
+  moderation-db-3:
+    <<: *postgres-ha-node
+    environment: {<<: *moderation-db-node, PATRONI_NAME: moderation-db-3}
+    volumes: [moderation-db-3-data:/var/lib/postgresql/data, ./db/moderation:/docker-entrypoint-initdb.d:ro]
+    networks: [moderation, dcs]
 
   moderation-service:
-    image: ${MODERATION_IMAGE:-augustinploteanu/pad-moderation-service:4.5.0}
+    image: ${MODERATION_IMAGE:-augustinploteanu/pad-moderation-service:5.0.0}
     depends_on:
       moderation-db:
         condition: service_healthy
@@ -365,24 +492,13 @@ services:
       DB_NAME: moderation
       DB_USER: moderation
       DB_PASSWORD: ${MODERATION_DB_PASSWORD:?set MODERATION_DB_PASSWORD in .env}
-      APPLICANT_URL: http://gateway:8001/applicant
-      CREDENTIAL_URL: http://gateway:8001/credential
-      SERVER_RULES_URL: http://gateway:8001/rules
-      SESSION_URL: http://gateway:8001/session
-      # Evaluate and GetCurrentRuleSet go to /pad.rules.v1.Rules through the
-      # broker instead of SERVER_RULES_URL above. Needs a Server Rules image
-      # from 4.0.0-rc.3 on; remove it to fall back to REST.
+      # Every call to another service goes through the broker over gRPC:
+      # Server Rules' GetCurrentRuleSet and Evaluate, Applicant's GetApplicant,
+      # Credential's ValidateCredentials and Session's ReportOutcome. The REST
+      # fallback through the Gateway's internal port went with that port.
       SERVER_RULES_GRPC_ADDRESS: broker:9001
-      # GetApplicant and ValidateCredentials go to Applicant and Credential
-      # through the broker instead of APPLICANT_URL and CREDENTIAL_URL above.
-      # Need Applicant and Credential images from 4.0.0-rc.2 on; remove them to
-      # fall back to REST.
       APPLICANT_GRPC_ADDRESS: broker:9001
       CREDENTIAL_GRPC_ADDRESS: broker:9001
-      # Decision outcomes are reported with Session's
-      # /pad.session.v1.Session/ReportOutcome through the broker instead of
-      # SESSION_URL above. Needs a Session image from 4.0.0-rc.3 on; remove it
-      # to fall back to REST.
       SESSION_GRPC_ADDRESS: broker:9001
       # Log lines go to the broker (topic logs, then Loki) on their own;
       # spans go to Tempo. See docs/logging-and-tracing.md.
@@ -400,22 +516,37 @@ services:
       retries: 20
     restart: unless-stopped
 
+  # server-rules-db is the HAProxy in front of the server-rules-db-1..3 cluster: 5432 the primary, 5433 the replicas.
   server-rules-db:
-    image: postgres:17-bookworm
+    <<: *postgres-ha-proxy
+    depends_on: [server-rules-db-1, server-rules-db-2, server-rules-db-3]
     environment:
-      POSTGRES_DB: server_rules
-      POSTGRES_USER: server_rules
-      POSTGRES_PASSWORD: ${SERVER_RULES_DB_PASSWORD:?Set SERVER_RULES_DB_PASSWORD in .env}
-    volumes:
-      - server-rules-db-data:/var/lib/postgresql/data
-      - ./db/server-rules:/docker-entrypoint-initdb.d:ro
+      CLUSTER: server-rules-db
+      PGUSER: server_rules
+      PGDATABASE: server_rules
+      PGPASSWORD: ${SERVER_RULES_DB_PASSWORD:?Set SERVER_RULES_DB_PASSWORD in .env}
     networks: [server-rules]
-    healthcheck:
-      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U server_rules -d server_rules"]
-      start_period: 60s
-      interval: 3s
-      timeout: 3s
-      retries: 20
+  server-rules-db-1:
+    <<: *postgres-ha-node
+    environment: &server-rules-db-node
+      PATRONI_SCOPE: server-rules-db
+      PATRONI_SUPERUSER_USERNAME: server_rules
+      PATRONI_SUPERUSER_PASSWORD: ${SERVER_RULES_DB_PASSWORD:?Set SERVER_RULES_DB_PASSWORD in .env}
+      POSTGRES_DB: server_rules
+      ETL_DB_PASSWORD: ${ETL_DB_PASSWORD:?set ETL_DB_PASSWORD in .env}
+      PATRONI_NAME: server-rules-db-1
+    volumes: [server-rules-db-1-data:/var/lib/postgresql/data, ./db/server-rules:/docker-entrypoint-initdb.d:ro]
+    networks: [server-rules, dcs]
+  server-rules-db-2:
+    <<: *postgres-ha-node
+    environment: {<<: *server-rules-db-node, PATRONI_NAME: server-rules-db-2}
+    volumes: [server-rules-db-2-data:/var/lib/postgresql/data, ./db/server-rules:/docker-entrypoint-initdb.d:ro]
+    networks: [server-rules, dcs]
+  server-rules-db-3:
+    <<: *postgres-ha-node
+    environment: {<<: *server-rules-db-node, PATRONI_NAME: server-rules-db-3}
+    volumes: [server-rules-db-3-data:/var/lib/postgresql/data, ./db/server-rules:/docker-entrypoint-initdb.d:ro]
+    networks: [server-rules, dcs]
   server-rules:
     image: ${SERVER_RULES_IMAGE:?set SERVER_RULES_IMAGE to a Gateway-compatible repository:tag}
     environment:
@@ -447,22 +578,38 @@ services:
       timeout: 3s
       retries: 5
     networks: [server-rules, backend]
+    restart: unless-stopped
+  # university-record-db is the HAProxy in front of the university-record-db-1..3 cluster: 5432 the primary, 5433 the replicas.
   university-record-db:
-    image: postgres:17-bookworm
+    <<: *postgres-ha-proxy
+    depends_on: [university-record-db-1, university-record-db-2, university-record-db-3]
     environment:
-      POSTGRES_DB: university_record
-      POSTGRES_USER: university_record
-      POSTGRES_PASSWORD: ${UNIVERSITY_RECORD_DB_PASSWORD:?Set UNIVERSITY_RECORD_DB_PASSWORD in .env}
-    volumes:
-      - university-record-db-data:/var/lib/postgresql/data
-      - ./db/university-record:/docker-entrypoint-initdb.d:ro
+      CLUSTER: university-record-db
+      PGUSER: university_record
+      PGDATABASE: university_record
+      PGPASSWORD: ${UNIVERSITY_RECORD_DB_PASSWORD:?Set UNIVERSITY_RECORD_DB_PASSWORD in .env}
     networks: [university-record]
-    healthcheck:
-      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U university_record -d university_record"]
-      start_period: 60s
-      interval: 3s
-      timeout: 3s
-      retries: 20
+  university-record-db-1:
+    <<: *postgres-ha-node
+    environment: &university-record-db-node
+      PATRONI_SCOPE: university-record-db
+      PATRONI_SUPERUSER_USERNAME: university_record
+      PATRONI_SUPERUSER_PASSWORD: ${UNIVERSITY_RECORD_DB_PASSWORD:?Set UNIVERSITY_RECORD_DB_PASSWORD in .env}
+      POSTGRES_DB: university_record
+      ETL_DB_PASSWORD: ${ETL_DB_PASSWORD:?set ETL_DB_PASSWORD in .env}
+      PATRONI_NAME: university-record-db-1
+    volumes: [university-record-db-1-data:/var/lib/postgresql/data, ./db/university-record:/docker-entrypoint-initdb.d:ro]
+    networks: [university-record, dcs]
+  university-record-db-2:
+    <<: *postgres-ha-node
+    environment: {<<: *university-record-db-node, PATRONI_NAME: university-record-db-2}
+    volumes: [university-record-db-2-data:/var/lib/postgresql/data, ./db/university-record:/docker-entrypoint-initdb.d:ro]
+    networks: [university-record, dcs]
+  university-record-db-3:
+    <<: *postgres-ha-node
+    environment: {<<: *university-record-db-node, PATRONI_NAME: university-record-db-3}
+    volumes: [university-record-db-3-data:/var/lib/postgresql/data, ./db/university-record:/docker-entrypoint-initdb.d:ro]
+    networks: [university-record, dcs]
   university-record:
     image: ${UNIVERSITY_RECORD_IMAGE:?set UNIVERSITY_RECORD_IMAGE to a Gateway-compatible repository:tag}
     environment:
@@ -494,28 +641,43 @@ services:
       timeout: 3s
       retries: 5
     networks: [university-record, backend]
-
-  # ---- Applicant Service ----
-  applicant-db:
-    image: postgres:17
-    environment:
-      POSTGRES_DB: applicant
-      POSTGRES_USER: applicant
-      POSTGRES_PASSWORD: ${APPLICANT_DB_PASSWORD:?set APPLICANT_DB_PASSWORD in .env}
-    volumes:
-      - applicant-db-data:/var/lib/postgresql/data
-      - ./db/applicant:/docker-entrypoint-initdb.d:ro
-    networks: [applicant]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U applicant -d applicant"]
-      start_period: 60s
-      interval: 2s
-      timeout: 3s
-      retries: 20
     restart: unless-stopped
 
+  # ---- Applicant Service ----
+  # applicant-db is the HAProxy in front of the applicant-db-1..3 cluster: 5432 the primary, 5433 the replicas.
+  applicant-db:
+    <<: *postgres-ha-proxy
+    depends_on: [applicant-db-1, applicant-db-2, applicant-db-3]
+    environment:
+      CLUSTER: applicant-db
+      PGUSER: applicant
+      PGDATABASE: applicant
+      PGPASSWORD: ${APPLICANT_DB_PASSWORD:?set APPLICANT_DB_PASSWORD in .env}
+    networks: [applicant]
+  applicant-db-1:
+    <<: *postgres-ha-node
+    environment: &applicant-db-node
+      PATRONI_SCOPE: applicant-db
+      PATRONI_SUPERUSER_USERNAME: applicant
+      PATRONI_SUPERUSER_PASSWORD: ${APPLICANT_DB_PASSWORD:?set APPLICANT_DB_PASSWORD in .env}
+      POSTGRES_DB: applicant
+      ETL_DB_PASSWORD: ${ETL_DB_PASSWORD:?set ETL_DB_PASSWORD in .env}
+      PATRONI_NAME: applicant-db-1
+    volumes: [applicant-db-1-data:/var/lib/postgresql/data, ./db/applicant:/docker-entrypoint-initdb.d:ro]
+    networks: [applicant, dcs]
+  applicant-db-2:
+    <<: *postgres-ha-node
+    environment: {<<: *applicant-db-node, PATRONI_NAME: applicant-db-2}
+    volumes: [applicant-db-2-data:/var/lib/postgresql/data, ./db/applicant:/docker-entrypoint-initdb.d:ro]
+    networks: [applicant, dcs]
+  applicant-db-3:
+    <<: *postgres-ha-node
+    environment: {<<: *applicant-db-node, PATRONI_NAME: applicant-db-3}
+    volumes: [applicant-db-3-data:/var/lib/postgresql/data, ./db/applicant:/docker-entrypoint-initdb.d:ro]
+    networks: [applicant, dcs]
+
   applicant:
-    image: ${APPLICANT_IMAGE:-georgerabus/pad-applicant-service:4.0.0}
+    image: ${APPLICANT_IMAGE:-georgerabus/pad-applicant-service:5.0.0}
     depends_on:
       applicant-db:
         condition: service_healthy
@@ -524,11 +686,11 @@ services:
       DB_DATABASE: applicant
       DB_USERNAME: applicant
       DB_PASSWORD: ${APPLICANT_DB_PASSWORD:?set APPLICANT_DB_PASSWORD in .env}
-      # A new applicant's story is handed over to each target by a gRPC call
-      # through the broker, named as the target registers with Service
-      # Discovery: records is /pad.records.v1.Records/CreateApplicant (#61).
+      # A new applicant is created by a saga on the broker's POST /sagas: one
+      # step per target, in this order, named as each registers with Service
+      # Discovery, then Applicant's own.
       HANDOVER_TARGETS: credential,records
-      BROKER_GRPC_ADDRESS: broker:9001
+      BROKER_URL: http://broker:8000
       # Every replica registers here on startup as http://$HOSTNAME:80.
       SERVICE_DISCOVERY_URL: http://service-discovery:8000
     deploy:
@@ -537,26 +699,40 @@ services:
     restart: unless-stopped
 
   # ---- Credential Service ----
+  # credential-db is the HAProxy in front of the credential-db-1..3 cluster: 5432 the primary, 5433 the replicas.
   credential-db:
-    image: postgres:17
+    <<: *postgres-ha-proxy
+    depends_on: [credential-db-1, credential-db-2, credential-db-3]
     environment:
-      POSTGRES_DB: credential
-      POSTGRES_USER: credential
-      POSTGRES_PASSWORD: ${CREDENTIAL_DB_PASSWORD:?set CREDENTIAL_DB_PASSWORD in .env}
-    volumes:
-      - credential-db-data:/var/lib/postgresql/data
-      - ./db/credential:/docker-entrypoint-initdb.d:ro
+      CLUSTER: credential-db
+      PGUSER: credential
+      PGDATABASE: credential
+      PGPASSWORD: ${CREDENTIAL_DB_PASSWORD:?set CREDENTIAL_DB_PASSWORD in .env}
     networks: [credential]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U credential -d credential"]
-      start_period: 60s
-      interval: 2s
-      timeout: 3s
-      retries: 20
-    restart: unless-stopped
+  credential-db-1:
+    <<: *postgres-ha-node
+    environment: &credential-db-node
+      PATRONI_SCOPE: credential-db
+      PATRONI_SUPERUSER_USERNAME: credential
+      PATRONI_SUPERUSER_PASSWORD: ${CREDENTIAL_DB_PASSWORD:?set CREDENTIAL_DB_PASSWORD in .env}
+      POSTGRES_DB: credential
+      ETL_DB_PASSWORD: ${ETL_DB_PASSWORD:?set ETL_DB_PASSWORD in .env}
+      PATRONI_NAME: credential-db-1
+    volumes: [credential-db-1-data:/var/lib/postgresql/data, ./db/credential:/docker-entrypoint-initdb.d:ro]
+    networks: [credential, dcs]
+  credential-db-2:
+    <<: *postgres-ha-node
+    environment: {<<: *credential-db-node, PATRONI_NAME: credential-db-2}
+    volumes: [credential-db-2-data:/var/lib/postgresql/data, ./db/credential:/docker-entrypoint-initdb.d:ro]
+    networks: [credential, dcs]
+  credential-db-3:
+    <<: *postgres-ha-node
+    environment: {<<: *credential-db-node, PATRONI_NAME: credential-db-3}
+    volumes: [credential-db-3-data:/var/lib/postgresql/data, ./db/credential:/docker-entrypoint-initdb.d:ro]
+    networks: [credential, dcs]
 
   credential:
-    image: ${CREDENTIAL_IMAGE:-georgerabus/pad-credential-service:4.0.0}
+    image: ${CREDENTIAL_IMAGE:-georgerabus/pad-credential-service:5.0.0}
     depends_on:
       credential-db:
         condition: service_healthy
@@ -566,15 +742,57 @@ services:
       DB_USERNAME: credential
       DB_PASSWORD: ${CREDENTIAL_DB_PASSWORD:?set CREDENTIAL_DB_PASSWORD in .env}
       CREDENTIAL_ISSUER_SECRET: ${CREDENTIAL_ISSUER_SECRET:?set CREDENTIAL_ISSUER_SECRET in .env}
-      # The same hand-over, to Applicant and University Record, when
-      # Credential is the one that starts an applicant.
-      HANDOVER_TARGETS: applicant,records
-      BROKER_GRPC_ADDRESS: broker:9001
       # Every replica registers here on startup as http://$HOSTNAME:80.
       SERVICE_DISCOVERY_URL: http://service-discovery:8000
     deploy:
       replicas: ${CREDENTIAL_REPLICAS:-2}
     networks: [credential, backend]
+    restart: unless-stopped
+
+  # ---- Data warehouse and ETL ----
+  # The warehouse holds what every service's database knows, as a star
+  # schema, for analysis without touching the services. The ETL loads it every
+  # 5 minutes and on POST /etl/run, reading each database's replicas on port
+  # 5433 as the read-only user `etl`. Neither publishes a port; Grafana reads
+  # the warehouse with a read-only user of its own. See README, "Warehouse and
+  # ETL", and the ETL's own README for what each table keeps.
+  warehouse-db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: warehouse
+      POSTGRES_USER: warehouse
+      POSTGRES_PASSWORD: ${WAREHOUSE_DB_PASSWORD:?set WAREHOUSE_DB_PASSWORD in .env}
+      # Read by db/warehouse/10-grafana-reader.sh on the first start, to create
+      # the user Grafana reads with.
+      WAREHOUSE_GRAFANA_PASSWORD: ${WAREHOUSE_GRAFANA_PASSWORD:?set WAREHOUSE_GRAFANA_PASSWORD in .env}
+    volumes:
+      - warehouse-db-data:/var/lib/postgresql/data
+      - ./db/warehouse:/docker-entrypoint-initdb.d:ro
+    networks: [warehouse]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U warehouse -d warehouse"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 60s
+    restart: unless-stopped
+
+  etl:
+    image: ${ETL_IMAGE:-catalinasiminiuc/pad-etl-service:5.0.0}
+    depends_on:
+      warehouse-db:
+        condition: service_healthy
+    environment:
+      ETL_DB_PASSWORD: ${ETL_DB_PASSWORD:?set ETL_DB_PASSWORD in .env}
+      WAREHOUSE_DB_PASSWORD: ${WAREHOUSE_DB_PASSWORD:?set WAREHOUSE_DB_PASSWORD in .env}
+      ETL_INTERVAL_SECONDS: ${ETL_INTERVAL_SECONDS:-300}
+      # Registered like every service, so Service Discovery health-checks it.
+      SERVICE_DISCOVERY_URL: http://service-discovery:8000
+    # Every service database's network, to reach its replicas under the same
+    # host name the service uses; the warehouse's; and backend, for Service
+    # Discovery and the broker's `logs` topic.
+    networks: [warehouse, backend, player, session, moderation, dm, applicant, credential,
+               server-rules, university-record]
     restart: unless-stopped
 
   # ---- Monitoring ----
@@ -673,6 +891,8 @@ services:
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_NEWS_NEWS_FEED_ENABLED: "false"
+      # The warehouse data source reads it from here; Grafana's user is read-only.
+      WAREHOUSE_GRAFANA_PASSWORD: ${WAREHOUSE_GRAFANA_PASSWORD:-}
     volumes:
       # The two subdirectories, not the whole provisioning folder: mounting
       # over it would hide the empty `alerting` and `plugins` directories the
@@ -686,7 +906,8 @@ services:
       # it is the port most likely to be taken on a developer's machine.
       - "127.0.0.1:${GRAFANA_PORT:-3300}:3000"
     depends_on: [prometheus, loki, tempo]
-    networks: [backend]
+    # backend for Prometheus, Loki and Tempo; warehouse for the warehouse.
+    networks: [backend, warehouse]
     restart: unless-stopped
 
 # One private network per service for its database, and a shared one the
@@ -701,19 +922,43 @@ networks:
   session:
   dm:
   moderation:
+  dcs:
+  warehouse:
+  # The Gateway and the Valkey nodes, and nothing else.
+  cache:
 
 volumes:
   broker-data:
-  applicant-db-data:
-  credential-db-data:
-  server-rules-db-data:
-  university-record-db-data:
-  player-db-data:
-  session-db-data:
-  dm-db-data:
-  moderation-db-data:
+  etcd-1-data:
+  etcd-2-data:
+  etcd-3-data:
+  player-db-1-data:
+  player-db-2-data:
+  player-db-3-data:
+  session-db-1-data:
+  session-db-2-data:
+  session-db-3-data:
+  dm-db-1-data:
+  dm-db-2-data:
+  dm-db-3-data:
+  moderation-db-1-data:
+  moderation-db-2-data:
+  moderation-db-3-data:
+  server-rules-db-1-data:
+  server-rules-db-2-data:
+  server-rules-db-3-data:
+  university-record-db-1-data:
+  university-record-db-2-data:
+  university-record-db-3-data:
+  applicant-db-1-data:
+  applicant-db-2-data:
+  applicant-db-3-data:
+  credential-db-1-data:
+  credential-db-2-data:
+  credential-db-3-data:
   prometheus-data:
   loki-data:
   promtail-data:
   grafana-data:
   tempo-data:
+  warehouse-db-data:

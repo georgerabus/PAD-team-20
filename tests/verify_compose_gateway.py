@@ -2,7 +2,7 @@
 
 Uses temporary credentials, signing keys, volumes and loopback ports. Does not
 read the project's .env or alter an existing Compose deployment. Failures in
-rules/records, Session's outgoing calls or the applicant hand-over remain failures;
+rules/records, Session's outgoing calls or the applicant saga remain failures;
 successful container startup alone is not a complete integration result.
 """
 
@@ -23,10 +23,17 @@ import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
+# Where each service answers on the backend network, by its Gateway prefix.
+SERVICE_URLS = {
+    'player': 'http://player:3000', 'session': 'http://session:3001',
+    'applicant': 'http://applicant:80', 'credential': 'http://credential:80',
+    'rules': 'http://server-rules:80', 'records': 'http://university-record:80',
+    'moderation': 'http://moderation-service:3000', 'dm': 'http://dm-service:3000',
+}
 HTTP_CLIENT = """
 import json,sys,urllib.error,urllib.request
 d=json.loads(sys.argv[1])
-r=urllib.request.Request(d.get('base','http://127.0.0.1:8001')+d['path'],
+r=urllib.request.Request(d['base']+d['path'],
     data=None if d['body'] is None else json.dumps(d['body']).encode(),
     method=d['method'],headers=d['headers'])
 try: response=urllib.request.urlopen(r,timeout=20)
@@ -174,12 +181,13 @@ def main():
     parser.add_argument('--records-image', required=True)
     parser.add_argument('--service-discovery-image')
     parser.add_argument('--broker-image')
-    parser.add_argument('--player-image', default='catalinasiminiuc/pad-player-service:3.0.0')
-    parser.add_argument('--session-image', default='catalinasiminiuc/pad-server-moderation-session-service:3.1.0')
-    parser.add_argument('--applicant-image', default='georgerabus/pad-applicant-service:4.0.0')
-    parser.add_argument('--credential-image', default='georgerabus/pad-credential-service:4.0.0')
-    parser.add_argument('--dm-image', default='augustinploteanu/pad-dm-service:4.5.0')
-    parser.add_argument('--moderation-image', default='augustinploteanu/pad-moderation-service:4.5.0')
+    parser.add_argument('--postgres-ha-image')
+    parser.add_argument('--player-image', default='catalinasiminiuc/pad-player-service:5.0.0')
+    parser.add_argument('--session-image', default='catalinasiminiuc/pad-server-moderation-session-service:5.0.0')
+    parser.add_argument('--applicant-image', default='georgerabus/pad-applicant-service:5.0.0')
+    parser.add_argument('--credential-image', default='georgerabus/pad-credential-service:5.0.0')
+    parser.add_argument('--dm-image', default='augustinploteanu/pad-dm-service:5.0.0')
+    parser.add_argument('--moderation-image', default='augustinploteanu/pad-moderation-service:5.0.0')
     parser.add_argument('--report', type=Path)
     args = parser.parse_args()
     checks = []
@@ -226,6 +234,7 @@ def main():
             **({'SERVICE_DISCOVERY_IMAGE': args.service_discovery_image}
                if args.service_discovery_image else {}),
             **({'BROKER_IMAGE': args.broker_image} if args.broker_image else {}),
+            **({'POSTGRES_HA_IMAGE': args.postgres_ha_image} if args.postgres_ha_image else {}),
             'DM_IMAGE': args.dm_image, 'MODERATION_IMAGE': args.moderation_image,
             'GATEWAY_HTTP_PORT': str(ports[0]),
             'DM_WS_PORT': str(dm_ports[0]), 'DM_WS_PORT_LAST': str(dm_ports[-1]),
@@ -241,6 +250,7 @@ def main():
         }
         for service in ('PLAYER', 'SESSION', 'DM', 'MODERATION', 'SERVER_RULES', 'UNIVERSITY_RECORD', 'APPLICANT', 'CREDENTIAL'):
             settings[service + '_DB_PASSWORD'] = secrets.token_hex(24)
+        settings['ETL_DB_PASSWORD'] = secrets.token_hex(24)
         env_file = work / '.env'
         env_file.write_text(''.join(f'{key}={value}\n' for key, value in settings.items()))
         command = ['docker', 'compose', '--project-directory', str(ROOT), '--env-file', str(env_file),
@@ -249,7 +259,13 @@ def main():
         def compose(*parts, input=None, timeout=180, live=False):
             return run([*command, *parts], input=input, timeout=timeout, live=live)
 
-        def internal(path, method='GET', body=None, headers=None, base='http://127.0.0.1:8001'):
+        def internal(path, method='GET', body=None, headers=None, base=None):
+            # Without a base, `path` is /<service>/...: the call goes to that
+            # service itself, on the backend network, as the broker would
+            # deliver it. The Gateway has no internal port any more.
+            if base is None:
+                prefix, _, rest = path.lstrip('/').partition('/')
+                base, path = SERVICE_URLS[prefix], '/' + rest
             headers = dict(headers or {})
             if body is not None:
                 headers['Content-Type'] = 'application/json'
@@ -284,8 +300,8 @@ def main():
                   [p['target'] for p in config['services']['session']['ports']], [3011])
             check('DM publishes only its WebSocket listener',
                   [p['target'] for p in config['services']['dm-service']['ports']], [3001])
-            check('Player calls Session through internal Gateway',
-                  config['services']['player']['environment']['SESSION_BASE_URL'], 'http://gateway:8001/session')
+            check('Player no longer calls Session over REST',
+                  'SESSION_BASE_URL' in config['services']['player']['environment'], False)
             for name, service in (('player', 'player'), ('dm', 'dm-service'),
                                   ('moderation', 'moderation-service'),
                                   ('applicant', 'applicant'), ('credential', 'credential')):
@@ -429,7 +445,7 @@ def main():
             check('add junior member to the real team', call(public + f'/player/teams/{team_id}/members', 'POST',
                   {'playerId': junior['playerId']}, player_auth)[0], 201)
             status, session = call(public + f'/player/teams/{team_id}/sessions', 'POST', headers=player_auth)
-            check('Player opens Session through Gateway port 8001', status, 201)
+            check('Player opens Session through the broker', status, 201)
             session_id = session['sessionId']
             session_auth = {'Authorization': 'Bearer ' + session['sessionToken']}
             junior_auth = {'Authorization': 'Bearer ' + junior['token']}
@@ -478,15 +494,21 @@ def main():
                 print('--- End DM WebSocket diagnostics ---', flush=True)
 
             status, applicant = internal('/applicant/applicants', 'POST', {'sessionId': session_id})
-            check('internal Gateway creates a real Applicant', status, 201)
+            check('internal Gateway creates a real Applicant', status in (201, 202), True)
             applicant_id = applicant['applicantId']
+            # 202: the saga is still running. Applicant's own slice is its last
+            # step, so once Applicant has the applicant, the saga has completed.
+            if status == 202:
+                wait_until = time.monotonic() + 60
+                while internal(f'/applicant/applicants/{applicant_id}')[0] != 200 and time.monotonic() < wait_until:
+                    time.sleep(1)
             check('moderator reads the real Applicant through Gateway',
                   call(public + f'/applicant/applicants/{applicant_id}/public', headers=session_auth)[0], 200)
             check('junior reads the real Applicant through Gateway',
                   call(public + f'/applicant/applicants/{applicant_id}/public', headers=junior_session_auth)[0], 200)
             check('public Gateway refuses the full internal Applicant view',
                   call(public + f'/applicant/applicants/{applicant_id}', headers=session_auth)[0], 403)
-            # Applicant hands the story over before it answers, so the others have it already.
+            # The saga keeps the story in Credential and University Record before Applicant.
             check('a new Applicant reaches Credential',
                   internal(f'/credential/applicants/{applicant_id}/credentials/validate', 'POST')[0], 200)
             check('a new Applicant reaches University Record',
@@ -494,15 +516,15 @@ def main():
                       'X-Player-Id': junior['playerId'], 'X-Session-Id': session_id,
                       'X-Session-Role': 'junior_mod', 'X-Record-Access': 'enrollment'})[0], 200)
 
-            # A story of one known document, handed over the way another service
-            # would, for the sharing checks below. Separate from the checks above.
+            # A story of one known document, posted the way the saga's step
+            # delivers it, for the sharing checks below. Separate from the checks above.
             fixture_id = str(uuid.uuid4())
             story = {'applicantId': fixture_id, 'sessionId': session_id,
                 'documents': [{'type': 'student_id', 'status': 'valid', 'fields': {
                     'studentId': 'FAF230042', 'fullName': 'Ana Rusu', 'faculty': 'FCIM', 'major': 'FAF',
                     'year': 3, 'issuedAt': '2023-09-01', 'expiresAt': '2099-06-30',
                 }}]}
-            check('Credential stores a story from another service',
+            check('Credential stores a story as the saga step does',
                   internal('/credential/applicants', 'POST', story)[0], 201)
             status, documents = call(public + f'/credential/applicants/{fixture_id}/credentials', headers=session_auth)
             check('moderator reads Credential fixture through Gateway', status, 200)
@@ -557,18 +579,27 @@ def main():
                   call(public + '/records/records/academic-year', headers=session_auth)[0], 200)
             status, next_applicant = call(public + f'/session/sessions/{session_id}/next-applicant', 'POST', headers=session_auth)
             check('Session requests the next Applicant', status, 202)
-            if status == 202:
+            door = next_applicant.get('applicantId') if status == 202 else None
+            # null: the saga is still running, and Session puts the applicant at
+            # the door once it completes, within 60 seconds.
+            wait_until = time.monotonic() + 65
+            while status == 202 and door is None and time.monotonic() < wait_until:
+                time.sleep(1)
+                current_status, current = call(public + f'/session/sessions/{session_id}/current-applicant', headers=session_auth)
+                door = current.get('applicantId') if current_status == 200 else None
+            check('Session puts the next Applicant at the door', door is not None, True)
+            if door is not None:
                 check('Session next-applicant exists in real Applicant service',
-                      internal('/applicant/applicants/' + next_applicant['applicantId'])[0], 200)
+                      internal('/applicant/applicants/' + door)[0], 200)
                 # Moderation reads the claim, has the documents checked and asks Server
                 # Rules for the session's rule set: every step is a call through Gateway.
                 check('Moderation records a decision on that Applicant',
                       call(public + '/moderation/decisions', 'POST', {
-                          'sessionId': session_id, 'applicantId': next_applicant['applicantId'],
+                          'sessionId': session_id, 'applicantId': door,
                           'moderatorId': moderator['playerId'], 'action': 'accept'}, session_auth)[0], 201)
 
             # Ending the shift makes Session send SessionCompleted to Player
-            # over the internal port. Nothing here delivers it by hand.
+            # through the broker. Nothing here delivers it by hand.
             check('Session ends the shift',
                   call(public + f'/session/sessions/{session_id}/end', 'POST', None, session_auth)[0], 200)
             time.sleep(1)

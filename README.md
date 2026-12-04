@@ -10,6 +10,10 @@ A game set in a university Discord server where a moderation team decides who ge
 - [Communication Contract](#communication-contract)
   - [Through the broker](#through-the-broker)
   - [Service-to-service calls](#service-to-service-calls)
+  - [Replicated databases](#replicated-databases)
+  - [Creating an applicant across three databases](#creating-an-applicant-across-three-databases)
+  - [Cache](#cache)
+  - [Warehouse and ETL](#warehouse-and-etl)
 - [Running the System](#running-the-system)
 - [Monitoring](#monitoring)
 - [GitHub Workflow](#github-workflow)
@@ -74,15 +78,23 @@ answering. It owns no database: the registry is held in memory.
 
 ## Architecture Diagram
 
-Lab 4 deployment topology. Every box is a container in `docker-compose.yml`:
+Lab 5 deployment topology. Every box is a container in `docker-compose.yml`:
 
-![Lab 4 deployment topology](docs/images/architecture-lab4.png)
+![Lab 5 deployment topology](docs/images/architecture-lab5.png)
 
-Five kinds of line, because the system now has five ways for one container to
-reach another: REST through the Gateway, a WebSocket straight to the service,
-a call through the Message Broker, registry traffic, and telemetry. The
-drawing is generated — `python3 docs/architecture-lab4.py` rebuilds the PNG
-from the layout in that file, so the diagram cannot quietly fall behind the
+Seven kinds of line, because the system now has seven ways for one container
+to reach another: REST through the Gateway, a WebSocket straight to the
+service, a call through the Message Broker, registry traffic, the cache, the
+warehouse, and telemetry. What Lab 5 added carries an orange **LAB 5** tag:
+every database is a Patroni cluster, a primary and two replicas behind HAProxy,
+with etcd electing the primary ([Replicated databases](#replicated-databases)),
+the broker coordinates the applicant saga, the Gateway caches in three Valkey
+nodes ([Cache](#cache)), and the ETL loads the warehouse that Grafana reads
+([Warehouse and ETL](#warehouse-and-etl)). The Gateway has one port: the calls
+between services, and the client requests for the services in
+`BROKER_SERVICES`, go through the broker, and the internal port 8001 is gone.
+The drawing is generated — `python3 docs/architecture-lab5.py` rebuilds the
+PNG from the layout in that file, so the diagram cannot quietly fall behind the
 Compose file it describes.
 
 What the picture does not say, and the sections below do: which service calls
@@ -91,7 +103,8 @@ the broker ([Through the broker](#through-the-broker)), and what the
 monitoring containers collect ([Monitoring](#monitoring)).
 
 Lab 2 deployment topology, kept because it is the shape the Gateway was built
-for and the broker did not change it:
+for. Since Lab 5 its internal port 8001, and the arrows back to it, are gone:
+those calls go through the broker.
 
 ```mermaid
 flowchart LR
@@ -116,8 +129,10 @@ flowchart LR
 Only Gateway publishes REST. Session and DM still validate Session tokens at
 their WS handshakes. Neither published WS port carries a REST route, so
 neither can be used to forge Gateway identity: Session answers `426` on a
-listener that serves upgrades alone, and the WS edge refuses anything that is
-not DM's upgrade path. Gateway negotiates their public URLs
+listener that serves upgrades alone, and Discord DMs publishes only its
+WebSocket listener, `3001`, never its REST port `3000`. (The Lab 2 WS edge
+above is gone: Discord DMs publishes that listener itself.) Gateway negotiates
+their public URLs
 using SESSION_PUBLIC_WS_BASE_URL and DM_PUBLIC_WS_BASE_URL. Read
 [integration status](docs/gateway-integration.md) for
 the image/client dependencies before treating this topology as a finished game.
@@ -144,9 +159,11 @@ listener in Lab 2. The domain responsibilities remain independent:
   Applicant, has Credential check the documents, asks Server Rules for the
   correct verdict under the session's current rule set, and reports the outcome
   to Session.
-- **Applicant, Credential and University Record** form a ring with no owner:
-  whichever is contacted first creates the applicant and hands its story to the
-  other two, which is why every pair has an arrow in both directions.
+- **Applicant, Credential and University Record** each keep a slice of every
+  applicant. In this design whichever was contacted first created the applicant
+  and handed its story to the other two, hence an arrow in both directions
+  between every pair. Since Lab 5 only Applicant creates one, by a saga on the
+  broker: see [Creating an applicant across three databases](#creating-an-applicant-across-three-databases).
 - **Discord DMs** checks channel access with Session, and fetches a document
   from Credential or a record from University Record when a player shares one
   into a channel.
@@ -277,10 +294,11 @@ Session's **public** key, for the WebSocket handshakes described below, which
 do not pass through the Gateway. No other service holds a key.
 
 **Internal endpoints.** Endpoints marked *internal* are called by another
-service, never by a client, and every call between services goes through the
-Gateway too. The Gateway is what keeps them internal: it refuses to route those
-paths for a caller from outside. This replaces the shared `X-Service-Secret`
-header used before the Gateway existed.
+service, never by a client. Every call between services goes through the
+Message Broker ([Through the broker](#through-the-broker)), and the Gateway
+refuses every internal path with `403 INTERNAL_ENDPOINT`, however it is
+written. This replaces the shared `X-Service-Secret` header used before the
+Gateway existed.
 
 A service-to-service call carries no token: the caller is a service, not a
 person, and the token was already consumed at the Gateway on the way in.
@@ -288,41 +306,32 @@ Usually it carries no identity either, because nobody in particular is asking:
 Session asking Server Rules for a rule set, or any of the three services being
 asked to start an applicant.
 
-**Which door a request arrives at is what decides this.** The Gateway listens
-on two ports:
-
-| Port | Published outside | Serves |
-|---|---|---|
-| `8000` | yes | everything except endpoints marked *internal* |
-| `8001` | no | everything, including internal endpoints |
-
-A client can only reach `8000`, where an internal path answers
-`403 INTERNAL_ENDPOINT`. Services reach `8001`, which is not published beyond
-the Docker network, and call each other there:
-
-```
-http://gateway:8001/<service>/<path>
-```
-
-So `POST /sessions` becomes `POST http://gateway:8001/session/sessions` when
-Player opens a shift. What a request may do depends on where it entered, not on
-a secret each service checks.
+**The Gateway has one port**, `8000`, published as `GATEWAY_HTTP_PORT`. Until
+Lab 5 it also had `8001`, unpublished, which served every endpoint including
+the internal ones, and where services called each other
+(`http://gateway:8001/<service>/<path>`). Once every one of those calls had
+moved to the broker, the port served nobody, and it was removed: what it still
+allowed was for anything inside the network to call any endpoint as any
+player. So `POST /sessions` is now Player's `CreateSession` over gRPC through
+the broker, and the Gateway answers `POST /session/sessions` with `403`.
 
 **A service acting for a player says so.** Sometimes the caller is a service
 but the request is still on someone's behalf: Discord DMs reads a record
 because a player asked to share it, and University Record must apply *that
 player's* record access, not Discord DMs'. The calling service therefore
-forwards the four identity headers it received, unchanged, and the Gateway
-passes them through on the internal port rather than stripping them as it does
-on the public one.
+forwards the player's identity with the call: in the broker envelope's
+`identity`, or as `x-player-id`, `x-session-id`, `x-session-role` and
+`x-record-access` in the gRPC metadata. The Gateway never takes identity
+headers from a caller; it sets them only from a token.
 
 A service that receives no identity headers must not fall back to allowing the
 read: a per-applicant record read without `X-Record-Access` is `403`, the same
 as a read whose access does not cover that record.
 
 The trade-off is deliberate, and it is the consequence of having a single
-authentication boundary: on the internal port any service can set those
-headers to anything, so anything already inside the system is trusted.
+authentication boundary: a service sending through the broker can name any
+player, so anything already inside the system is trusted. Only services on
+the internal networks can reach the broker.
 
 **WebSockets are the exception.** The Gateway negotiates the connection and
 hands the client a URL to reach the service directly, so it is not left sitting
@@ -364,24 +373,23 @@ applies twice.
 ### Data management and the applicant bootstrap
 
 Each service keeps its own database and nothing is shared. The one flow that
-spans services is creating an applicant, and **no service is in charge of it**.
-Applicant, Credential and University Record each expose the same
-`POST /applicants`, and it has two uses. Called with `{sessionId}`, the service
-was contacted first: it generates the whole coherent story, hands it to the
-other two on that same endpoint, through the Gateway's internal port, and keeps
-its own slice. Called with a story, it keeps its slice and passes nothing on.
-None of the three is a required entry point: Session calls Applicant today, and
-would get the same kind of applicant from either of the others.
+spans services is creating an applicant. Applicant, Credential and University
+Record each keep a slice of the same story, and **only Applicant creates one**.
+Session asks it with `CreateApplicant {sessionId}`. Applicant generates the
+whole coherent story and starts a saga on the broker, which keeps the story in
+Credential, then in University Record, then in Applicant itself: see
+[Creating an applicant across three databases](#creating-an-applicant-across-three-databases).
+Credential and University Record receive a story only as a step of that saga,
+and generate none. A service that already has the `applicantId` leaves it as it
+is and answers `200`.
 
-The hand-over finishes before the first call answers, so the other two already
-have the applicant when the caller receives its `applicantId`. If one of them
-does not accept the story, the call answers `502 PEER_UNAVAILABLE` and the
-service keeps nothing, so the caller can ask again. A service that already has
-the `applicantId` leaves it as it is and answers `200`.
+An applicant is ready once its saga has completed, when every slice is kept.
+Session calls it to the door only then (see
+[Server Moderation Session Service](#server-moderation-session-service)).
 
-All three are Laravel and generate with the same `StoryGenerator` class, copied
-unchanged into each service, so a story looks the same whichever service starts
-it.
+Until Lab 4, any of the three could be contacted first: it generated the story
+with its copy of the same `StoryGenerator` and handed it to the other two, one
+call at a time. Since Lab 5, only Applicant generates one.
 
 The story has four parts: what the applicant *presents* at the door (which may
 be false), the *ground truth* in the records, the *documents* they hand over,
@@ -392,7 +400,7 @@ and the *deception* metadata linking them.
 {
   "applicantId": "UUID",
   "sessionId": "UUID",
-  "origin": "enum(applicant|credential|university_record)",  // contacted first
+  "origin": "applicant",               // the service that generated it
   "presented": {                       // Applicant keeps
     "name": "string", "studentId": "string", "major": "string", "year": "int",
     "role": "enum(student|other_major|ta|staff|alumni|outsider)",
@@ -474,7 +482,7 @@ roster needs.
 | `POST /sessions/{id}/roles` `[REST]` | `{assignments:[RoleAssignment]}` | `200` |
 | `POST /sessions/{id}/start` `[REST]` | — | `200 {status:"active", startedAt, ruleSetVersion}` *(calls Server Rules)* |
 | `POST /sessions/{id}/token` `[REST]` | — | `200 {sessionToken}` *(current role and recordAccess)* |
-| `POST /sessions/{id}/next-applicant` `[REST]` | — | `202 {applicantId}` *(calls Applicant)* |
+| `POST /sessions/{id}/next-applicant` `[REST]` | — | `202 {applicantId}` *(calls Applicant; `null` while the applicant is on the way)* \| `502 UPSTREAM_UNAVAILABLE` |
 | `GET /sessions/{id}/current-applicant` `[REST]` | — | `200 {applicantId}` |
 | `POST /sessions/{id}/outcomes` `[REST]` | `{decisionId, applicantId, correct, penalty}` *(internal, Moderation)* | `200` |
 | `POST /sessions/{id}/end` `[REST]` | — | `200 SessionResult` *(reads the decision log from Moderation, sends SessionCompleted to Player)* |
@@ -511,14 +519,52 @@ roster needs.
 
 `WS /sessions/{id}/live` pushes: `{type:"shift_started", ruleSetVersion}` (the
 client then calls `POST /sessions/{id}/token` to pick up its `recordAccess`),
-`{type:"applicant_changed", applicantId}`, `{type:"score_updated", score,
-penalties}`, `{type:"shift_ended", result}`.
+`{type:"applicant_changed", applicantId}`, `{type:"applicant_unavailable"}`
+(see below), `{type:"score_updated", score, penalties}`,
+`{type:"shift_ended", result}`.
 
 On `start`, Session asks Server Rules for the shift's rule set, passing the
 moderator's level so later shifts get harder. On each outcome from Moderation it
 updates score / penalties / `applicationsProcessed` and advances the current
 applicant. On `end` it reads the decision log from Moderation, so the final
 result comes from the authoritative record, not from its running counters.
+
+**Calling the next applicant.** `next-applicant` sends Applicant
+`CreateApplicant {sessionId}` through the broker, with a `deadline` 1 second
+before the request's own limit (`REQUEST_TIMEOUT_MS`, 5 seconds by default). It
+waits for the answer until 0.5 seconds before that limit. Applicant keeps 2.5
+seconds of a deadline for itself, so it waits for its saga at most 1.5 seconds,
+enough for a saga that meets no failure. The door, meaning `currentApplicantId`
+and the `applicant_changed` push, only ever shows an applicant whose saga has
+completed. No player sees one that a compensation may still remove.
+
+| Applicant answers | Session answers | The door |
+|---|---|---|
+| `201 {applicantId}` | `202 {applicantId}` | changes now |
+| `202 {applicantId, statusPath}` | `202 {applicantId: null}`: one is on the way | changes once the saga completes |
+| anything else, or nothing in time | `502 UPSTREAM_UNAVAILABLE` | stays as it was |
+
+After a `202`, Session follows the saga in the background. It reads
+`GET http://broker:8000<statusPath>` about once a second:
+
+- `completed`: the applicant goes to the door, with `applicant_changed`.
+- `compensated`, `failed` or `404`: nothing usable was kept. Session asks
+  Applicant again with a new `messageId`, as above, and handles that answer
+  the same way.
+- `running`, `compensating`, or no answer: it reads again. The saga ends by
+  itself.
+
+An applicant goes to the door only if the door still holds what it held when
+its call started, or nobody. Session checks this in one conditional `UPDATE`.
+A call that completes after a newer one has filled the door changes nothing.
+An applicant still on the way may fill a door that an outcome has emptied.
+
+Session stops following when the shift ends, and 60 seconds after the
+moderator's request. If no applicant has reached the door by then, it pushes
+`{type:"applicant_unavailable"}`, and the moderator can ask again. The
+following is kept in memory, for example lost when Session restarts. So a
+client that hears neither push within 60 seconds of a `202 {applicantId: null}`
+treats it as `applicant_unavailable`.
 
 **How the numbers are reached.** `penalties` is the sum of the `penalty` values
 Moderation reported, and `score` is 10 points per correct decision minus the
@@ -539,8 +585,8 @@ whole shift while a token only lives 15 minutes.
 
 | Method & path | Request | Response |
 |---|---|---|
-| `POST /applicants` `[REST]` | `{sessionId}` *(internal, Session)* | `201 {applicantId}` *(generates the story, hands it to Credential and University Record)* \| `502` |
-| `POST /applicants` `[REST]` | `ApplicantStory` *(internal, Credential or University Record)* | `201 {applicantId}` *(keeps its slice)* \| `200` *(already had it)* |
+| `POST /applicants` `[REST]` | `{sessionId}` *(internal, Session, through the broker)* | `201 {applicantId}` *(the saga completed)* \| `202 {applicantId, statusPath}` *(not yet)* \| `502 PEER_UNAVAILABLE` \| `500 HANDOVER_FAILED` |
+| `POST /applicants` `[REST]` | `ApplicantStory` *(the saga's last step, through the broker)* | `201 {applicantId}` *(keeps its slice)* \| `200` *(already had it)* |
 | `GET /applicants/{id}` `[REST]` | *(internal, Moderation — includes impostor flag)* | `200 Applicant` |
 | `GET /applicants/{id}/public` `[REST]` | — *(session token of the applicant's session, any role)* | `200 ApplicantPublic` *(what the moderator sees)* \| `401` \| `403` \| `404` |
 | `GET /applicants?sessionId=` `[REST]` | — *(session token of that session)* | `200 [ApplicantPublic]` \| `401` \| `403` |
@@ -557,8 +603,9 @@ whole shift while a token only lives 15 minutes.
 { "...ApplicantPublic":"...", "isImpostor":"bool", "strategy":"string" }
 ```
 
-**Sends** `ApplicantStory` to the other two when contacted first.
-**Receives** it from them → keep the `presented` and `deception` slice.
+**Starts** the saga that creates every applicant, on the broker's `POST /sagas`.
+**Receives** the story as the saga's last step → keep the `presented` and
+`deception` slice.
 
 ### Credential Service
 
@@ -578,18 +625,18 @@ missing or malformed), then enforces:
 2. The identity's `role` is `moderator`. Otherwise `403 ROLE_NOT_ALLOWED`. The
    documents are handed to the moderator; a junior mod sees one only when the
    moderator shares it into a channel, and then Discord DMs makes the call with
-   the moderator's forwarded identity through Gateway port 8001.
+   the moderator's forwarded identity, through the broker (`GetCredential`).
 
 | Method & path | Request | Response |
 |---|---|---|
-| `POST /applicants` `[REST]` | `{sessionId}` *(internal, Session)* | `201 {applicantId}` *(generates the story, hands it to Applicant and University Record)* \| `502` |
-| `POST /applicants` `[REST]` | `ApplicantStory` *(internal, Applicant or University Record)* | `201 {applicantId}` *(keeps the documents)* \| `200` *(already had it)* |
+| `POST /applicants` `[REST]` | `ApplicantStory` *(the saga's first step, through the broker)* | `201 {applicantId}` *(keeps the documents)* \| `200` *(already had it)* \| `422` *(no story, such as `{sessionId}` alone)* |
 | `GET /applicants/{id}/credentials` `[REST]` | — *(session token, moderator)* | `200 [Credential]` \| `401` \| `403` \| `404` |
 | `GET /credentials/{id}` `[REST]` | — *(session token, moderator)* | `200 Credential` \| `401` \| `403` \| `404 CREDENTIAL_NOT_FOUND` |
 | `POST /applicants/{id}/credentials/validate` `[REST]` | — *(internal, Moderation)* | `200 CredentialValidation` \| `404` |
 
-An applicant is readable here as soon as the call that created it has answered:
-the story is handed over before it does.
+An applicant at the door is always readable here. Credential's step is the
+saga's first, and Session calls an applicant to the door only once its saga
+has completed.
 
 **Document fields.** `fields` depends on `type`. Unmarked fields are strings,
 and every listed field is required: a document missing one is `incomplete` by
@@ -654,8 +701,8 @@ every document is sound. Validation reads nothing outside Credential (not the
 claim, not the records), so a genuine document carried by the wrong person
 passes. That case is left to the players.
 
-**Sends** `ApplicantStory` to the other two when contacted first.
-**Receives** it from them → keep the `documents` slice as above.
+**Receives** the story as the saga's first step → keep the `documents` slice
+as above. `DeleteApplicant` undoes it.
 
 ### Server Rules Service
 
@@ -701,6 +748,28 @@ The verdict is the most severe effect among the rules that fire: `ban`, then
 not the records: for a genuine applicant the claim is the truth, and a
 non-genuine one already fails `is_genuine`.
 
+
+**Internal operations and Lab 5 behavior.** Session calls
+`/pad.rules.v1.Rules/CreateRuleSet` through `broker:9001` with
+`{session_id, level}` and receives `{rule_set_version}` (int64). Moderation uses
+`GetCurrentRuleSet {session_id}` and `Evaluate {rule_set_version, subject}`;
+the latter returns `{verdict, violations:[{rule_id, predicate}]}`. The exact
+field presence rules are in the service's `proto/rules.proto`.
+
+Client reads use the Gateway's `HttpRequest` envelope. Successful versioned
+reads allow `Cache-Control: private, max-age=30`; `/rules/current`, `/status`,
+`/up`, `/logs`, writes and errors use `no-store`. The broker reply preserves
+this in `payload.headers.cache-control`; the outer POST remains `no-store`.
+Gateway cache entries must remain isolated by path, query and caller identity.
+
+During PostgreSQL failover, temporary database errors return HTTP 503
+`DEPENDENCY_UNAVAILABLE`, or gRPC `UNAVAILABLE` with
+`x-error: DEPENDENCY_UNAVAILABLE` and `x-error-details: {}`. `/status` does not
+query the database. `DB_CONNECT_TIMEOUT_SECONDS` defaults to 2 (minimum 2);
+this limits connection establishment, not the complete request. Failed
+connections outside transactions are disconnected for the next request;
+no application-level write retry is added.
+
 ### University Record Service
 
 Reads split into two kinds. **Per-applicant** records (`enrollment`, `emails`,
@@ -718,8 +787,7 @@ shares a record into a channel, made with that player's token.
 
 | Method & path | Request | Response |
 |---|---|---|
-| `POST /applicants` `[REST]` | `{sessionId}` *(internal)* | `201 {applicantId}` *(generates the story, hands it to Applicant and Credential)* \| `502` |
-| `POST /applicants` `[REST]` | `ApplicantStory` *(internal, Applicant or Credential)* | `201 {applicantId}` *(keeps its slice)* \| `200` *(already had it)* |
+| `POST /applicants` `[REST]` | `{sessionId}` to generate a story, or `ApplicantStory` to receive one *(internal compatibility endpoint)* | `201 {applicantId}` \| `200` *(already had it)* |
 | `GET /records/enrollment?applicantId=` `[REST]` | — | `200 {enrolled, studentId, major, year, status}` \| `403` |
 | `GET /records/emails?applicantId=` `[REST]` | — | `200 {email, inGroupList}` \| `403` |
 | `GET /records/courses` `[REST]` | *(global, gated by `courses` assignment)* | `200 {courses:[string]}` \| `403` |
@@ -727,8 +795,51 @@ shares a record into a channel, made with that player's token.
 | `GET /records/schedule?applicantId=` `[REST]` | — | `200 {entries:[{course, day, time}]}` \| `403` |
 | `GET /records/fcim-messages?applicantId=` `[REST]` | — | `200 {messages:[{author, text, ts}]}` \| `403` |
 
-**Sends** `ApplicantStory` to the other two when contacted first.
-**Receives** it from them → keep the `groundTruth` slice.
+**Receives** the story as the saga's second step → keep the `groundTruth`
+slice. `DeleteApplicant` undoes it.
+
+
+**Saga participant (Lab 5).** The saga does not call the REST route above.
+It delivers an envelope to `POST /broker/deliver` with `source: "broker"`,
+`target: "records"`, `kind: "request"`, no player identity, UUID `messageId`
+and `correlationId`, and an ISO-8601 `deadline` with timezone:
+
+| Operation | Payload | Inner reply |
+|---|---|---|
+| `CreateApplicant` | `ApplicantStory` | `201 {applicantId}` or `200 {applicantId}` when already stored |
+| `DeleteApplicant` | `{applicantId}` | `200 {applicantId, deleted:bool}` |
+
+The transport response is HTTP 200 with `{status, payload}`. Repeating a
+`messageId` returns its stored reply; reusing it for a different payload gives
+409 `MESSAGE_CONFLICT`. A transaction stores the projection and receipt
+together. Compensation deletes the record and related consumed-event receipts,
+and retains a marker: a late create returns 409 `APPLICANT_COMPENSATED`.
+Compensating an absent applicant succeeds with `deleted:false`. Expired work
+returns inner 504 `DEADLINE_EXCEEDED`; temporary database/lock failures return
+inner 503 `DEPENDENCY_UNAVAILABLE`. There is no local pending flag.
+
+The existing `/pad.records.v1.Records/CreateApplicant` gRPC handover remains
+available. DM reads through `GetRecord {source, applicant_id}` on that service;
+`applicant_id` is empty for `courses` and `academic-year`. Its reply is
+`{data_json}`, the complete record encoded as a JSON string. Sender identity
+travels in `x-player-id`, `x-session-id`, `x-session-role`, `x-record-access`.
+Refusals preserve gRPC status and `x-error`/`x-error-details` trailers.
+
+**Cache and failover.** Successful `GET /records/academic-year` allows
+`private, max-age=30`. All other reads (including assignment-dependent courses),
+health, logs, writes and errors use `Cache-Control: no-store`. `HttpRequest`
+replies preserve the inner policy in `payload.headers.cache-control`.
+Temporary database errors use HTTP 503 `DEPENDENCY_UNAVAILABLE` or gRPC
+`UNAVAILABLE` with the same error code in trailers. `/status` is independent
+of the database, and `DB_CONNECT_TIMEOUT_SECONDS=2` bounds connection setup,
+not the entire request. Failed connections outside transactions are disconnected;
+there is no added application-level write retry.
+
+The service repositories contain the PHPUnit checks and disposable Patroni
+probes. The PHP gRPC recovery probes invoke the handlers directly; they do not
+claim to exercise the broker/RoadRunner wire path. The own-service Postman
+collection covers public cache headers and direct participant compensation
+replay; it is not a substitute for the full coordinator saga integration test.
 
 ### Moderation Service
 
@@ -786,6 +897,10 @@ only.
 | `POST /channels/{id}/messages` `[REST]` | `{content}` or `{share: Share}` | `201 Message` \| `403` |
 | `WS /ws?sessionId=&token=` `[WS]` | — | see below |
 
+Both GETs answer `Cache-Control: no-store`, so the Gateway never caches them:
+messages also arrive over the WebSocket, and which channels a player sees
+follows their channel access in Session. Neither change passes the Gateway.
+
 ```json
 // Share — what to pull into the channel
 { "applicantId":"UUID",
@@ -808,8 +923,12 @@ server → client:
 ```json
 { "type":"message", "channelId":"UUID", "authorId":"UUID", "content":"string|null", "attachment":"object|null", "ts":"timestamp" }
 { "type":"presence", "channelId":"UUID", "online":["UUID"] }
-{ "type":"error", "code":"enum(CHANNEL_ACCESS_DENIED|SHARE_DENIED)" }
+{ "type":"error", "code":"enum(CHANNEL_ACCESS_DENIED|SHARE_DENIED|DEPENDENCY_UNAVAILABLE)" }
 ```
+
+`DEPENDENCY_UNAVAILABLE` means the database could not be reached for that
+frame, during a failover: the frame is lost, the socket stays open, and the
+client may send it again.
 
 ### Service Discovery
 
@@ -866,14 +985,18 @@ these callers carries a circuit breaker of its own.
 | Session | Server Rules | `CreateRuleSet` | gRPC 9001, through the broker | `POST /rules` on `gateway:8001` |
 | Session | Moderation | `ListSessionDecisions` | gRPC 9001, through the broker | `GET /sessions/{id}/decisions` on `gateway:8001` |
 | Session | Player | `SessionCompleted` | event on topic `session.completed` | `POST /internal/events/session-completed` |
-| Applicant, Credential | Each other and University Record | `CreateApplicant` | gRPC 9001, through the broker, to every service in `HANDOVER_TARGETS` | `POST /applicants` on `gateway:8001` |
+| Applicant | Message Broker | `POST /sagas`: the saga that creates an applicant | HTTP on `broker:8000` | `CreateApplicant` over gRPC to every service in `HANDOVER_TARGETS` (Lab 4) |
+| The broker's saga coordinator | Credential, University Record, Applicant | `CreateApplicant`, `DeleteApplicant` | envelope on each one's `POST /broker/deliver` | the same Lab 4 hand-over |
+| Session | Message Broker | `GET /sagas/{id}`, after Applicant's `202` | HTTP on `broker:8000` | nothing: new in Lab 5 |
 | Moderation | Applicant | `GetApplicant` | gRPC 9001, through the broker | `GET /applicants/{id}` on `gateway:8001` |
 | Moderation | Credential | `ValidateCredentials` | gRPC 9001, through the broker | `POST /applicants/{id}/credentials/validate` on `gateway:8001` |
 | Moderation | Server Rules | `GetCurrentRuleSet`, `Evaluate` | gRPC 9001, through the broker | `GET /rules/current`, `POST /rules/evaluate` on `gateway:8001` |
 | Discord DMs | Credential | `GetCredential` | gRPC 9001, through the broker | `GET /credentials/{id}` on `gateway:8001` |
 | Discord DMs | University Record | `GetRecord` | gRPC 9001, through the broker | `GET /records/*` on `gateway:8001` |
-| Gateway | Server Rules, University Record | `HttpRequest` | envelope on `POST /messages`, for the client requests it routes there | a direct call to one instance |
-| Player, Session, Gateway, Service Discovery (and the broker's own lines) | the broker itself | `LogBatch` | event on topic `logs`, written into Loki | each instance's own `GET /logs`, collected by Service Discovery |
+| Moderation | Session | `ReportOutcome` | gRPC 9001, through the broker | `POST /sessions/{id}/outcomes` on `gateway:8001` |
+| Discord DMs | Session | `CheckChannelAccess` | gRPC 9001, through the broker | `GET /sessions/{id}/access-check` on `gateway:8001` |
+| Gateway | Server Rules, University Record, Discord DMs, Moderation (`BROKER_SERVICES`) | `HttpRequest` | envelope on `POST /messages`, for the client requests it routes there | a direct call to one instance |
+| Player, Session, Gateway, Service Discovery, the ETL (and the broker's own lines) | the broker itself | `LogBatch` | event on topic `logs`, written into Loki | each instance's own `GET /logs`, collected by Service Discovery |
 
 Most are requests with an answer; `SessionCompleted` is an event, queued by
 topic, retried, and parked as a dead letter if it never lands. `LogBatch` is an
@@ -898,38 +1021,567 @@ answer differently, because only one of them decides anything.
 
 ### Service-to-service calls
 
-Two calls are still synchronous REST through the Gateway's internal port
-8001. Session already serves both as broker operations (`ReportOutcome` and
-`CheckChannelAccess`, since Session 4.0.0-rc.3); they move when Moderation and
-Discord DMs switch to them. There is no fallback between the two ways: a call
-that moved to the broker fails as a broker call, and does not quietly retry
-itself over REST.
+The last two synchronous REST calls through the Gateway's internal port 8001,
+Moderation reporting a decision to Session and Discord DMs checking channel
+access, moved onto the broker in Lab 4, as Session's `ReportOutcome` and
+`CheckChannelAccess` (see the table above). There is no fallback between the
+two ways: a call that moved to the broker fails as a broker call, and does not
+quietly retry itself over REST.
 
-| Caller | Callee | Purpose | Moves to |
+With nothing left calling it, the Gateway's internal port 8001 was removed in
+Gateway 5.0.0-rc.2, and with it Discord DMs' and Moderation's REST fallback
+addresses on `gateway:8001`. Postman and `tests/verify_compose_gateway.py` call
+an internal endpoint directly on the service, on the backend network, as the
+broker delivers it.
+
+### Replicated databases
+
+Each service keeps its own database, under the same host name, database name,
+user and password as before. What answers there is now a cluster of three
+PostgreSQL 17 nodes run by Patroni, one primary and two replicas, which elect
+the primary through a three-node etcd shared by every cluster. The host name a
+service already uses (`applicant-db`, `credential-db`, …) belongs to an HAProxy
+in front of its cluster, so no service changes its configuration:
+
+| Port | Reaches | Used by |
+|---|---|---|
+| `5432` | the current primary, reads and writes | the service |
+| `5433` | the two replicas, read only, in turn | the ETL, and nothing else |
+
+A service reads from the primary too: a replica can be a moment behind, and a
+read right after a write could miss it.
+
+Replication is synchronous: a commit returns once one replica has it as well,
+so a failover never loses a write that was already confirmed. With one replica down, the primary carries on with the
+other. With both down, it carries on alone and unprotected until one is back,
+and if it stops in that state Patroni promotes neither, since both may be
+behind.
+
+**Failover.** When the primary stops, Patroni promotes a replica within about
+25 seconds. HAProxy asks each node's Patroni which one is the primary, sends new
+connections there and closes the ones still open to the old primary. The
+service sees its connection drop and opens a new one on its next query. A
+transaction open at that moment is lost, and so is the request it belonged to.
+
+**A request that needs the database while it cannot be reached** answers:
+
+```json
+503 { "error": "DEPENDENCY_UNAVAILABLE", "message": "human readable", "details": {} }
+```
+
+That is a query that fails on a connection error (SQLSTATE class `08`), on a
+server shutting down or starting up (`57P01`, `57P02`, `57P03`), on a server
+that is read only (`25006`), or on a connection that drops in the middle of
+it, as HAProxy drops them on a failover. That last one has no SQLSTATE from
+the server (PHP's PDO reports `HY000`), so it is known by the client library's
+message, as Laravel's `LostConnectionDetector` does. Through the broker it is
+a reply with status `503`, never stored as the message's reply, or
+`UNAVAILABLE` with `x-error: DEPENDENCY_UNAVAILABLE` over gRPC.
+
+The failure is the database's, not the instance's, and every instance of the
+service shares that database, so the code never counts against an instance.
+The broker already counts neither a reply's status nor a gRPC error that
+carries `x-error`. The Gateway passes a `503 DEPENDENCY_UNAVAILABLE` on as it
+is, without counting it or trying again, where it counts any other `503`.
+Otherwise one failover would trip every instance of the service and remove them
+all from Service Discovery.
+
+**`GET /status` does not touch the database**, for the same reason: Service
+Discovery calls it every 10 seconds and drops an instance after three failures.
+
+The clusters start empty; nothing is carried over from the single databases.
+Every service creates its schema on startup, as it does today, and the
+template runs each `db/<service>/` script once, when the cluster is created.
+Every cluster has the read-only user `etl`, for the warehouse.
+
+#### The template
+
+One image, `georgerabus/pad-postgres-ha` (built from
+[docker/postgres-ha/](docker/postgres-ha/)), runs every node and every HAProxy:
+`postgres:17.12-trixie` with Patroni 4.1 from the PGDG repository and HAProxy
+3.0 from Debian. etcd is `quay.io/coreos/etcd:v3.6.16`. For each database in
+Compose:
+
+| Service | What it is |
+|---|---|
+| `<service>-db` | the HAProxy, under the host name the service already uses; healthy once the primary answers in the service's database |
+| `<service>-db-1`, `-2`, `-3` | the Patroni nodes, each with its volume `<service>-db-<n>-data` |
+| `etcd-1`, `-2`, `-3` | the shared etcd, on the `dcs` network with every node and no service |
+
+- **Users.** The service's user is the cluster's superuser and owns its
+  database, with the password it already had, as with the postgres image.
+  `replicator` replicates, with the same password. `etl` is in
+  `pg_read_all_data`, reads with `default_transaction_read_only` on, and has
+  the password `ETL_DB_PASSWORD`, the same in every cluster.
+- **Creation.** The first node to take etcd's initialize key runs `initdb`,
+  then `pad-post-bootstrap`: it creates the database, runs the `db/<service>/`
+  scripts in it as the service's user, and creates `etl`. The other two nodes
+  copy the primary with `pg_basebackup` and stream from it.
+- **Settings**, in `patroni.yml`: `ttl` 20, `loop_wait` 5, `retry_timeout` 5,
+  `synchronous_mode`, `use_pg_rewind`, so an old primary comes back as a
+  replica on its own, and `failsafe_mode`: while etcd does not answer, a
+  primary that still reaches both replicas stays primary. Without it, one
+  slow moment of etcd's disk made every primary step down at once, and
+  requests failed until they came back. HAProxy asks each node's `GET /primary` or
+  `GET /replica` on port 8008 every 2 seconds, marks it down after 2 failures,
+  and then closes the connections still open to it.
+- **Upgrading from Lab 4.** The single databases' volumes (`<service>-db-data`)
+  are no longer used. `docker compose up` creates the clusters empty, and
+  `docker volume rm pad-team-20_<service>-db-data` frees the old ones. The
+  services then create their schema again, as on a first start.
+
+`patronictl` shows a cluster: who is the primary, who is the synchronous
+standby, and how far each replica is behind.
+
+```bash
+docker compose exec applicant-db-1 patronictl -c /etc/patroni/patroni.yml list
+```
+
+**A cluster that never finishes its first start.** If etcd answers too slowly
+while a cluster is created, Patroni can lose track of the node creating it:
+its write of the `initialize` key times out after it has landed, and that key
+has no owner. Then every node logs `waiting for leader to bootstrap` forever.
+It can only happen before the cluster exists. Deleting the key lets the nodes
+race again:
+
+```bash
+docker compose exec etcd-1 etcdctl del /service/dm-db/initialize
+```
+
+`tests/verify_postgres_ha.py` runs etcd and two clusters from this Compose in
+a disposable project. It checks everything above: the roles, the service's
+user and database on `5432`, the `db/player/` script run once, `etl` on
+`5433` and unable to write, and a primary killed with every confirmed write
+kept. It also checks that the old primary comes back as a replica and that a
+primary goes on committing with both replicas down, and that a primary stays
+primary with all three etcd nodes stopped. On a laptop both
+clusters were up 27 s after `docker compose up`, and the new primary took over
+19 to 24 s after the old one was killed. Idle, a node takes about 70 MB, an
+etcd node about 40 MB, and an HAProxy about 15 MB, plus the `psql` its
+healthcheck runs.
+
+### Creating an applicant across three databases
+
+Creating an applicant is the only change that spans databases: Applicant,
+Credential and University Record each keep a slice of the same story (see
+[Data management](#data-management-and-the-applicant-bootstrap)). Until Lab 4,
+the service contacted first handed the story to the other two one call at a
+time, which was not atomic. If University Record refused the story after
+Credential had kept its slice, Credential kept it and nobody removed it. Since
+Lab 5, an applicant is created by a saga, coordinated by the broker, which
+already reaches every instance and keeps its state in `/data`. We chose a saga over a
+two-phase commit; [the difference](#a-saga-and-not-a-two-phase-commit) is
+below.
+
+**Applicant writes nothing itself.** Contacted by Session, it generates the
+story, gives it to the coordinator under an ID of its own choosing and waits at
+most 5 seconds, less if Session's deadline is nearer. Every write, Applicant's
+own slice included, is a call from the coordinator, which records it in `/data`
+before making it. Nothing therefore depends on Applicant staying up: a
+coordinator that restarts finishes what it started. Applicant answers Session's
+`CreateApplicant`:
+
+| The saga | Applicant answers |
+|---|---|
+| finished: `completed` | `201 {applicantId}`, as today |
+| finished: `compensated` | `502 PEER_UNAVAILABLE`, as today: nothing is kept anywhere, ask again |
+| finished: `failed` (see below) | `500 HANDOVER_FAILED` |
+| not finished within the wait, or not reachable | `202 {applicantId, statusPath}` |
+
+**A `202` is a promise, not a failure**: the creation ends by itself, one way
+or the other. Session reads `GET http://broker:8000<statusPath>`
+(`/sagas/{id}`) about once a second until it ends: `completed`, the applicant
+is ready everywhere; `compensated`, `failed` or `404`, nothing was kept, so it
+asks for another applicant. A `404` only happens when Applicant could not reach
+the broker and the broker never recorded the creation. Session sending the
+same message again gets the same `202`, as replies are stored per `messageId`.
+What the players see meanwhile is in
+[Calling the next applicant](#server-moderation-session-service): the door only
+shows an applicant once its saga has completed.
+
+**How the coordinator calls a participant.** As an envelope on the
+participant's `POST /broker/deliver`, with the same instance selection, reroute
+and breaker as any request. Applicant, Credential and University Record already
+serve that endpoint, so no `.proto` changes, and the broker needs none of their
+stubs.
+
+| Field | Value |
+|---|---|
+| `messageId` | a UUIDv5 whose namespace is the `sagaId` and whose name is the step's number, from 1, and the direction (`2:do`, `2:undo`): the same for every attempt at one call, so a participant applies it once |
+| `correlationId` | the `sagaId` |
+| `source` | `broker` |
+| `target`, `operation`, `payload` | the step's or its compensation's |
+| `identity` | `null` |
+| `deadline` | 10 seconds after the attempt starts |
+
+#### Saga
+
+```
+POST /sagas
+{ "sagaId": "UUID",
+  "steps": [
+    { "service": "credential", "operation": "CreateApplicant", "payload": ApplicantStory,
+      "compensation": { "operation": "DeleteApplicant", "payload": { "applicantId": "UUID" } } },
+    { "service": "records", "operation": "CreateApplicant", "payload": ApplicantStory,
+      "compensation": { "operation": "DeleteApplicant", "payload": { "applicantId": "UUID" } } },
+    { "service": "applicant", "operation": "CreateApplicant", "payload": ApplicantStory,
+      "compensation": null } ],
+  "waitSeconds": 5 }
+```
+
+The coordinator runs the steps in order, and records each one before sending it
+and once it is answered.
+
+- **Refused**, any `4xx` except `408` and `429`: the step failed, and the
+  coordinator runs the compensations of the steps already done, newest first.
+- **No usable answer**, a `5xx`, `408`, `429` or nothing before the deadline:
+  the same message is sent again after pauses that double from 0.5 to 5
+  seconds, for up to 30 seconds from the first attempt. Then the step failed.
+  It may still have taken effect, with only its answer lost, so its own
+  compensation runs first, once the deadline of its last attempt has passed:
+  from then on the step can no longer take effect (rule 1 below).
+- **A compensation** is sent again until it succeeds, after pauses that double
+  up to 30 seconds. It is never refused; if one is, the saga stops as `failed`,
+  for a person to look at.
+- **A step without a compensation** comes after every step that has one, and is
+  sent again until it succeeds, after pauses that double up to 30 seconds: once
+  the steps that can be undone are done, the saga only goes forward. A refusal
+  there also stops it as `failed`.
+
+`steps` holds at least one step. A `POST` whose steps are out of that order is
+refused with `422`.
+
+Applicant's slice is that last step because it is what makes the applicant
+visible: players only find applicants through Applicant, so nobody sees one
+half made, and no service needs a pending state. University Record's step is
+the one that decides; once it has kept its slice, the saga can only complete.
+
+A coordinator that restarts resumes every unfinished saga at the step it was
+on, by sending the same message again; a participant that already handled it
+answers from its record.
+
+States: `running` → `completed`, or `running` → `compensating` →
+`compensated`, or `failed`.
+
+#### A saga and not a two-phase commit
+
+Both make the three writes all or nothing. They differ in when a write becomes
+real and in what a failure costs.
+
+In a **two-phase commit**, the coordinator first asks every participant to
+prepare: each makes its changes and keeps them, locks included, in a prepared
+transaction (`PREPARE TRANSACTION` in PostgreSQL), then votes. If every vote is
+yes, the coordinator records the decision to commit and every participant
+commits; one no, and every participant rolls back. Nobody ever sees half an
+applicant. But a prepared participant may not decide on its own: until the
+decision reaches it, it holds its locks, and if the coordinator stops between
+the two phases, it waits for it. Every participant has to be up for the whole
+exchange, and every database has to allow prepared transactions and keep them
+through a failover.
+
+A **saga** is a sequence of local transactions, each committed at once by its
+own service, with a compensation for each one that can be undone. When a step
+is refused, the coordinator runs the compensations of the steps already done,
+newest first. Nothing waits on anything else and every database stays an
+ordinary one. But there is no isolation: until its compensation runs, a slice
+exists and can be read. And every compensation has to be written, has to be
+repeatable and has to succeed.
+
+| | Two-phase commit | Saga |
+|---|---|---|
+| A write becomes real | once every participant has voted yes | at once, in its own service |
+| On a failure | every prepared transaction is rolled back | the steps already done are compensated, newest first |
+| Isolation | nothing is visible before the commit | a slice is visible before the end |
+| Locks | held from prepare to the decision, across services | only inside each local transaction |
+| The coordinator stops | prepared participants wait for it, locks held | nothing waits; the saga resumes when it is back |
+| A participant needs | prepared transactions, kept through a failover | a compensation for each step that can be undone |
+
+We chose the saga. Each slice is rows that only its applicant owns, so deleting
+them undoes the step exactly. The one place half an applicant could be seen is
+closed by the order of the steps: Applicant's slice, the only one players find
+applicants through, comes last. A two-phase commit would buy isolation we do
+not need, at the price of locks held across three services and participants
+left waiting while the coordinator restarts.
+
+#### The coordinator's endpoints
+
+On the broker's port 8000, next to `POST /messages`:
+
+| Method & path | Request | Response |
+|---|---|---|
+| `POST /sagas` | above | `201 Saga` *(finished within `waitSeconds`)* \| `202 Saga` *(not yet)* \| `409 SAGA_CONFLICT` \| `422` \| `503 SAGA_STORE_UNAVAILABLE` |
+| `GET /sagas/{id}` | — | `200 Saga` \| `404 SAGA_NOT_FOUND` |
+
+- `waitSeconds` is 0 to 10, by default 0.
+- A `POST` with an ID that already exists and the same body answers what a
+  `GET` would, `201` or `202`, so it can be repeated safely. With a different
+  body it is `409`.
+- A `503` means nothing was recorded and nothing started; Applicant then
+  answers `502`.
+- Like `POST /messages`, both count against `MAX_CONCURRENT_REQUESTS` (`429`)
+  and are traced: every call the coordinator makes joins the trace of the
+  `POST` that started it, also after a restart.
+
+```json
+// Saga
+{ "sagaId": "UUID",
+  "state": "enum(running|completed|compensating|compensated|failed)",
+  "steps": [
+    { "service": "credential", "operation": "CreateApplicant",
+      "compensation": "DeleteApplicant",      // or null
+      "state": "enum(pending|done|failed|compensated)", "attempts": "int",
+      "lastError": { "status": "int", "error": "string", "message": "string" } } ],  // or null
+  "createdAt": "timestamp", "updatedAt": "timestamp" }
+```
+
+The payloads stay out of it: they hold the whole story.
+
+#### What a participant serves
+
+Applicant, Credential and University Record, as operations through the broker:
+
+| Operation | Payload | Answers |
+|---|---|---|
+| `CreateApplicant` | `ApplicantStory` | `201 {applicantId}` \| `200` *(already had it)*, unchanged |
+| `DeleteApplicant` | `{applicantId}` | `200 {applicantId, deleted:bool}` *(Credential and University Record)* |
+
+Each answers `503 DEPENDENCY_UNAVAILABLE` while its database cannot be reached,
+and the coordinator tries again. Three rules make the coordinator correct:
+
+1. **Nothing is committed after the message's deadline.** Work that runs out
+   of time is rolled back. The coordinator relies on it whenever it acts on a
+   timeout: past its deadline, a call that was not answered can no longer take
+   effect.
+2. **Every operation can be repeated.** `CreateApplicant` and
+   `DeleteApplicant` are applied once per `messageId`, through
+   `handled_messages` as `CreateApplicant` already is.
+3. **A compensation succeeds whenever its payload is valid.** `DeleteApplicant`
+   for an applicant the service does not have answers `200 {deleted:false}`,
+   not `404`: the step it undoes may never have arrived.
+
+`tests/verify_saga.py` runs the saga end to end in disposable containers, in
+about 75 seconds: the real broker, Applicant and Credential, each service with
+its own PostgreSQL, and Session's `CreateApplicant` sent to the broker as
+Session sends it. It checks each service's database after four sagas:
+
+- one that completes;
+- one that University Record refuses, after which Credential's slice is gone;
+- one whose University Record is down past the retries, compensated once it is
+  back, its own step first;
+- one whose Credential database is down for 8 seconds, which still completes.
+
+It then checks that every service keeps the same applicants. University Record
+is a stand-in unless `--records-image` names the real one; the refusal is only
+checked with the stand-in.
+
+### Cache
+
+The Gateway caches in Valkey the answers to GET requests and the tokens it has
+verified. No other service uses Valkey.
+
+**Three nodes, sharded by the Gateway.** `valkey-1`, `valkey-2` and `valkey-3`
+keep nothing on disk and evict the least recently used keys when full
+(`allkeys-lru`): losing one loses only cache. The Gateway picks the node for
+each key on a consistent-hashing ring of its own. Every node owns 160 points of
+a 32-bit ring, and a key belongs to the node of the first point after its
+hash, so a node added or lost moves only the keys next to its own points,
+about one key in N, where `hash % N` would move most of them. This is not Redis
+Cluster, whose 16384 hash slots are assigned to nodes and moved between them
+explicitly.
+
+A node that does not answer leaves the ring until it answers again, and the
+cache never fails a request: when Valkey cannot answer, the request goes to the
+service, with `X-Cache: MISS`.
+
+**GET answers.**
+
+- Only a client's request, on port `8000`, answered `200` and without
+  `Cache-Control: no-store`, is cached: for the answer's `max-age` if it sets
+  one, otherwise 30 seconds.
+- The key is `gw:get:{service}:{generation}:{sha256(path?query + identity)}`,
+  where identity is the four identity headers the Gateway sends with the
+  request, empty on a public route. Two callers never share an entry.
+- The entry keeps the status, the headers and the body. Every GET on port
+  `8000` is answered with `X-Cache: HIT` or `X-Cache: MISS`.
+
+**Invalidation.** A request with any other method to a service, once answered
+`2xx`, increments that service's generation, `gw:gen:{service}`: every entry
+kept for the service stops being found and expires on its own. The prefix a
+write invalidates is therefore the service. Keys are hashes spread over three
+nodes, so they cannot be matched by prefix, and one `INCR` replaces a scan of
+all three.
+
+A change that does not come through the Gateway, a broker operation or a
+WebSocket message, invalidates nothing, so an answer can be up to 30 seconds
+old. **Owners mark `Cache-Control: no-store`** on every GET whose answer
+changes that way and must be seen at once, such as Applicant's
+`GET /applicants?sessionId=`, which Session fills through the broker.
+
+**Tokens.** `gw:auth:{sha256(token)}` holds the claims the Gateway read from a
+valid token, for 30 seconds and never past the token's `exp`. The key is a
+hash, so Valkey never holds a token that could be used. A token that fails the
+check is not cached.
+
+**What the Gateway adds to this** (5.0.0-rc.1; the details are in the
+[Gateway's README](pad-gateway-service/README.md#cache)):
+
+- A generation that is missing, the first time, after its node was emptied or
+  after it was evicted, starts from the clock in microseconds. It is then
+  above every value it had before, so an entry kept under an old value is
+  never found again.
+- A node that does not answer within 0.25 seconds leaves the ring
+  (`CACHE_NODE_DOWN` in the Gateway's log). It is asked `PING` every 5 seconds
+  and, once it answers, is emptied before it joins again (`CACHE_NODE_UP`):
+  what it held may have gone stale while it was out.
+- `Cache-Control: no-cache` is treated like `no-store`. A `HIT` also carries
+  `Age`, the seconds since the entry was kept.
+- Every method other than GET counts as a write, `HEAD` and `OPTIONS`
+  included.
+- Behind the broker, the `HttpRequest` reply keeps `cache-control` among its
+  headers, so `no-store` and `max-age` reach the Gateway the same way.
+
+Marked `no-store` already, for example: Player's profile and progression,
+Session's shift state and current applicant, and Discord DMs' channel list and
+channel history. Server Rules' `GET /rules/current?sessionId=` changes through
+the broker too, and needs it.
+
+**Why a ring and not `hash % N`.** A key that changes node is a miss, and the
+copy on its old node is dead weight until it expires. The Gateway's
+`tools/key_movement.py` counts the keys that move, for 100 000 keys on three
+nodes:
+
+| Change | The ring | `hash % N` | Least possible |
 |---|---|---|---|
-| Moderation | Session | `POST /sessions/{id}/outcomes` — report the decision | `ReportOutcome` |
-| Discord DMs | Session | `GET /sessions/{id}/access-check` — enforce channel access | `CheckChannelAccess` |
+| A fourth node added | 29.4% | 75.2% | 25.0% |
+| One of three lost | 34.2% | 66.5% | 33.3% |
+
+When a node is lost, the ring moves only that node's keys; `hash % N` also
+moves 33 232 keys whose node is still up. The 160 points per node keep the
+shares even: with one point each, the three nodes held between 1.3% and 76.4%
+of the keys, with 160 between 32.2% and 34.2%.
+
+**Redis Cluster** places keys differently: each key falls in one of 16384 hash
+slots (`CRC16(key) mod 16384`), and the cluster assigns every slot to a primary
+in a table all its nodes share. Adding a node moves nothing until slots are
+resharded to it, key by key, while clients follow `MOVED` and `ASK`
+redirects; a lost primary is replaced by its replica. That keeps every key
+reachable, which data needs and a cache does not: here an entry lost with a
+node is only a miss, so the ring needs no replicas, no slot moves and no
+cluster-aware client. The Gateway's README compares the two point by point.
+
+**Seeing it work**, from the common project:
+
+```bash
+# A cacheable GET twice: MISS, then HIT. TOKEN is a player token, from
+# POST /player/auth/login; TEAM is a team the player belongs to.
+for i in 1 2; do curl -s -o /dev/null -D - -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8080/player/teams/$TEAM | grep -iE "^x-cache|^age"; done
+# What one node holds: entries, generations and token claims.
+docker compose exec valkey-1 valkey-cli --scan --pattern 'gw:*'
+# Lose a node while requests come in: each still answers. The Gateway notices
+# the node on its next use and logs it; once it is back, it rejoins, emptied,
+# within 5 seconds.
+docker compose stop valkey-2
+docker compose start valkey-2
+docker compose logs gateway | grep CACHE_NODE
+# The keys that move, from the Gateway's repository:
+python tools/key_movement.py
+```
+
+### Warehouse and ETL
+
+`warehouse-db` is a PostgreSQL 17 database with a star schema, which Grafana
+reads. The `etl` service, in Python, loads it every 5 minutes and on
+`POST /etl/run`, which answers
+`200 {runId, startedAt, finishedAt, rows:{<table>:int}}` (with `failed`, the
+tables not loaded and why, when a source could not be read), `409 ETL_RUNNING`
+while a run is going, or `503 WAREHOUSE_UNAVAILABLE`. Like every service, it
+publishes no port.
+
+The ETL reads each service's database on port `5433` of its usual host, the
+replicas, as the user `etl` (`pg_read_all_data`, password `ETL_DB_PASSWORD` in
+`.env`), so a load never weighs on a primary. It joins each database's network
+to do so.
+
+Loading is incremental. For each table it reads the rows changed since the
+table's watermark minus one minute and inserts or updates them by primary key,
+so a row committed late is not missed and a row read twice does no harm. The
+watermarks are kept in the warehouse's `etl_runs` table.
+
+**What leaves a service's database**: identifiers, timestamps, categories,
+numbers and booleans. Never a secret (password hashes, tokens, keys,
+signatures), never anything that names or reaches a person, real or generated
+(names, usernames, emails, student IDs, messages, free text), and never a whole
+JSON document: the ETL takes out the fields it needs.
+
+**Every owner tells Part 4**, in issue #106, for each table the
+warehouse needs: its primary key; the column that holds the time of the last
+change, or that it has none; whether rows are ever deleted; and the columns to
+copy, without the personal ones and the secrets. Incremental loading misses a
+table without such a column and every deleted row (the saga's compensations
+delete from Credential and University Record), so such a table is loaded whole
+on every run, or left out.
+
+#### What the warehouse holds
+
+The ETL is its own service, [pad-etl-service](pad-etl-service/), image
+`catalinasiminiuc/pad-etl-service` (`ETL_IMAGE`); its README has every table
+with what it keeps and why. In short:
+
+| Facts | Dimensions |
+|---|---|
+| `fact_shift`, `fact_shift_player` (Session) | `dim_player`, `dim_team`, `bridge_team_member` (Player) |
+| `fact_decision` (Moderation) | `dim_channel` (Discord DMs) |
+| `fact_message` (Discord DMs, never the text) | `dim_rule_set` (Server Rules) |
+| `fact_applicant` (Applicant), `fact_credential` (Credential), `fact_applicant_record` (University Record) | `dim_date` |
+
+No table in the system had a column for the time of its last change except the
+Laravel services' `updated_at`, so Moderation's decisions and Discord DMs'
+channels and messages load by the time they were written (rows only ever
+added), Applicant and Server Rules by `updated_at`, and the rest — players,
+teams, shifts, and Credential and University Record, which the saga's
+compensations delete from — whole on every run. `etl_runs` records every run:
+what started it, how it went, rows per table, the watermarks, and what could
+not be read.
+
+Nothing personal or secret is copied: no username, email, password hash, name,
+student ID, document contents, signature, message text, or whole JSON
+document. The ETL's tests check it on every build, against sample databases
+whose every personal value is marked.
+
+Run a load now, from inside the network:
+
+```bash
+docker compose exec etl python -c "import urllib.request as u; print(u.urlopen(u.Request('http://localhost:8000/etl/run', method='POST')).read().decode())"
+```
+
+Grafana reads the warehouse as `grafana_reader`, created when `warehouse-db`
+first starts and allowed to read and nothing else: the *PAD Team 20 —
+Warehouse* dashboard.
 
 ## Running the System
 
 The common `docker-compose.yml` starts Gateway, Service Discovery, the Message
-Broker, the eight domain services, their separate PostgreSQL databases and a WS-only edge.
+Broker, the eight domain services, each one's database as a three-node Patroni
+cluster behind HAProxy, the three etcd nodes they share, Loki and Promtail, and
+the data warehouse with its ETL.
 Service Discovery publishes no port. Domain REST ports and
 all database ports stay private. Client REST uses `http://127.0.0.1:8080` and
 the prefixes `/player`, `/session`, `/applicant`, `/credential`, `/rules`,
 `/records`, `/moderation`, `/dm`.
 
-**Every new applicant reaches University Record.** Applicant and Credential
-hand its story to University Record as well, as a gRPC `CreateApplicant` call
-through the broker, so a junior with enrollment access can read the
-applicant's enrollment as soon as the applicant exists. `SessionCompleted` is
+**Every new applicant reaches University Record.** The saga Applicant starts
+keeps the story in Credential and University Record before Applicant itself,
+so a junior with enrollment access can read the applicant's enrollment as soon
+as the applicant is at the door. `SessionCompleted` is
 connected too: Session sends it to Player when a shift ends, and the shift is
 counted without anyone delivering the event by hand. See
 [integration status and verification](docs/gateway-integration.md).
 
 ### What you need
 
-- Docker with Compose
+- Docker with Compose, and more than 4 GB of memory for Docker: the whole stack
+  is over fifty containers, and in 4 GB its databases did not stay healthy
 - OpenSSL, to generate the Player and Session signing keys
 - The published image references for Gateway, Server Rules and University
   Record that `.env.example` lists
@@ -974,9 +1626,9 @@ its own service, so ordinary HTTP requests reach no route on either: both answer
 
 All published ports bind to loopback for the local presentation.
 
-Services call `http://gateway:8001/<prefix>/...`. Port 8001 is never published
-on the host. Gateway upstreams use the container ports: DM and Moderation are
-both on port 3000, regardless of their former host ports.
+Services call each other through the broker, never through the Gateway, which
+listens only on 8000. Gateway upstreams use the container ports: DM and
+Moderation are both on port 3000, regardless of their former host ports.
 
 ### Replicas
 
@@ -1031,8 +1683,8 @@ The Gateway reads each service's instances from Service Discovery and spreads
 its requests across them. What goes through the Message Broker is placed by
 the broker instead, by load, and rerouted when an instance fails.
 
-PostgreSQL initializes the Node services' schemas from `db/<service>` on an
-empty volume. Applicant/Credential use Laravel migrations at startup and need
+The Node services' schemas come from `db/<service>`, run once when a
+database's cluster is created (see [The template](#the-template)). Applicant/Credential use Laravel migrations at startup and need
 no APP_KEY because they are JSON APIs with no cookie/session encryption.
 Credential still needs CREDENTIAL_ISSUER_SECRET to sign documents. Named volumes retain data; `docker compose down -v` deletes this deployment's data.
 
@@ -1044,8 +1696,9 @@ Session story through the Gateway: the client sends `Authorization`, never the
 identity headers, and a folder of its own checks that the boundary holds — no
 token is `401`, a header the caller sets buys nothing, and an internal endpoint
 on the published port is `403`, however the path is written. The five requests
-the contract marks internal go to `gateway:8001`, which is not published, so
-the whole collection runs from inside the Docker network:
+the contract marks internal go straight to Session and Player on the backend
+network (`sessionServiceBaseUrl`, `playerServiceBaseUrl`), which nothing
+publishes, so the whole collection runs from inside the Docker network:
 
 ```bash
 docker run --rm --network pad-team-20_backend -v "$PWD/postman:/etc/newman" \
@@ -1054,8 +1707,16 @@ docker run --rm --network pad-team-20_backend -v "$PWD/postman:/etc/newman" \
 ```
 
 Run it from the host instead and the client story still runs against
-`http://127.0.0.1:8080`, but those five requests cannot reach the internal
-listener and fail, along with the assertions that depend on them.
+`http://127.0.0.1:8080`, but those five requests cannot reach the services
+and fail, along with the assertions that depend on them.
+
+For Lab 5 it also checks that the reads which change by themselves (a
+player's profile, progression and friends, a shift's state and its current
+applicant) answer `Cache-Control: no-store` and `X-Cache: MISS`, so the
+Gateway's cache never serves them; that **Current applicant** reads the door
+again, about once a second, while the applicant's saga is still running and
+**Next applicant** answered `applicantId: null`; and, in **Ids that are not
+UUIDs**, that Player and Session refuse such an id with `400 INVALID_ID`.
 
 Its **The Message Broker** folder checks the broker itself: who is registered and for which topics, what the broker is carrying,
 whether anything has been given up on as a dead letter, and both envelope
@@ -1069,17 +1730,26 @@ the host it cannot connect.
 `postman/applicant-and-credential.postman_collection.json` follows the same
 rules and runs the same way, under its own file name. It opens a real session
 through Player and Session, then covers every Applicant and Credential
-endpoint: the internal ones on `gateway:8001`, the players' reads with a
+endpoint: the internal ones straight on the services, the players' reads with a
 session token, and a folder of its own checking that identity headers the
-caller sets and internal paths are refused on the published port.
+caller sets and internal paths are refused on the published port. Applicants
+are created by saga, so Credential's documents come from the saga's first
+step, and Credential refuses a `POST /applicants` without the story with `422`.
+Folder 5 drives the saga coordinator directly, with Credential as its only
+participant: a saga whose second step is refused ends `compensated`, with the
+first step's slice gone from Credential, then the same `POST` repeated, a
+conflicting one (`409`), steps out of order (`422`) and an unknown saga
+(`404`).
 
 `postman/dm-and-moderation.postman_collection.json` runs one shift through
 Discord DMs and Moderation with real tokens, checks DM's and Session's
 WebSocket ports (`426`, `401`, `403`), and saves `dmSocketUrl` and
-`sessionSocketUrl` for a live demo in Postman. Its last folder covers Lab 4:
-both services' topics and `GET /logs`, the same calls sent to the broker as
-`HttpRequest` envelopes, and a `RulesUpdated` event sent twice. It runs inside
-the Docker network:
+`sessionSocketUrl` for a live demo in Postman. Folder 6 covers Lab 4: both
+services' topics and `GET /logs`, the same calls sent to the broker as
+`HttpRequest` envelopes, and a `RulesUpdated` event sent twice. Folder 7 covers
+the Gateway's cache: a read kept and answered `HIT`, a write to the service
+that makes the next read a `MISS`, Discord DMs' `no-store` history never kept,
+and `X-Cache` on the Gateway's own `401`. It runs inside the Docker network:
 
 ```bash
 docker run --rm --network pad-team-20_backend -v "$PWD/postman:/etc/newman" \
@@ -1094,7 +1764,7 @@ evidence for this deployment.
 The test starts its own fresh Compose project and removes only its temporary
 resources. It hands Credential one known document for the sharing checks and
 separately checks that a new applicant reaches Credential and University
-Record, so a missing hand-over remains a failure. It runs two replicas of each
+Record, so a saga step that did not run remains a failure. It runs two replicas of each
 registered service and checks that every replica is listed in Service Discovery
 and answers its `/status`, that a socket on one Discord DMs replica sees
 presence and messages from the other, and that a Moderation replica added at
@@ -1115,6 +1785,7 @@ runtime registers and stopped ones drop out.
 | Gateway | [`augustinploteanu/pad-gateway-service`](https://hub.docker.com/r/augustinploteanu/pad-gateway-service) |
 | Service Discovery | [`georgerabus/pad-service-discovery`](https://hub.docker.com/r/georgerabus/pad-service-discovery) |
 | Message Broker | [`georgerabus/pad-message-broker`](https://hub.docker.com/r/georgerabus/pad-message-broker) |
+| ETL | [`catalinasiminiuc/pad-etl-service`](https://hub.docker.com/r/catalinasiminiuc/pad-etl-service) |
 
 Images are tagged `username/service-name:version`, with the version following
 the same scheme as the repository tags below. `docker-compose.yml` pins an exact
@@ -1144,8 +1815,8 @@ docker compose --profile monitoring up -d
 ```
 
 Grafana is then at **http://localhost:3300**, opening on *PAD Team 20 —
-System Overview*, with the *PAD Team 20 — Logs* dashboard beside it and all
-three data sources connected. There is no login: it is a page of counts and container names on a
+System Overview*, with the *PAD Team 20 — Logs* and *PAD Team 20 — Warehouse*
+dashboards beside it and all four data sources connected. There is no login: it is a page of counts and container names on a
 developer's own machine, and the port is bound to the loopback address.
 
 Stop them again without touching the system:
@@ -1250,6 +1921,13 @@ impostor. Details in [docs/logging-and-tracing.md](docs/logging-and-tracing.md).
 one request across every service by the trace id pasted into its box, every
 error with its stack, and the full collection filtered by service and level.
 
+*PAD Team 20 — Warehouse* is what the system did, read from the data
+warehouse: decisions per day and how they turned out, moderators' accuracy by
+what the applicant claimed to be, impostors caught or let in and which
+deceptions work, claimed status against the university's record, shift
+scores, players by level, the documents applicants carry, messages per
+channel, and every ETL run.
+
 Under a load test driving Player past its limit, the dashboard shows both
 replicas at 98% and 100% of their own limits, two instances flagged as
 critically loaded, and the Gateway's status mix shifting to mostly `429`
@@ -1263,8 +1941,11 @@ with `408` and `503` appearing behind it.
 | `LOGS_TOKEN` | *(empty)* | The operator token for the Gateway's `GET /logs`. Empty, the download refuses every request |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://tempo:4318` in `.env.example` | Where the services send spans. Empty, trace ids are still made and logged; only the export is off |
 | `METRICS_EXTRA_INSTANCES` | `gateway=http://gateway:8000` | Instances watched for metrics without registering |
+| `WAREHOUSE_DB_PASSWORD` | *(required)* | The warehouse's owner, which the ETL writes with |
+| `WAREHOUSE_GRAFANA_PASSWORD` | *(required)* | `grafana_reader`, which the Warehouse data source reads with |
+| `ETL_INTERVAL_SECONDS` | `300` | How often the ETL loads the warehouse |
 
-Both dashboards, the three data sources, and the Prometheus, Loki, Promtail
+The three dashboards, the four data sources, and the Prometheus, Loki, Promtail
 and Tempo configuration all live in [monitoring/](monitoring/) and are provisioned on
 startup. Edits made in the Grafana UI are not written back: change the JSON
 there, or export from Grafana and replace the file.

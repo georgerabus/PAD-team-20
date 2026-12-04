@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "Player & Server Moderation Session",
-    "description": "Every REST endpoint of both services, run top to bottom as one story: two players register and become friends, a team is formed, the team opens a shift, a junior mod joins and is given records and channels, one applicant is called to the door, the shift ends, and the SessionCompleted event turns the result into XP. The shift currently scores zero: Session builds the result from Moderation's decision log, and Moderation cannot record a decision until Credential knows the applicant, which waits on ApplicantInitialized being delivered. Ids and tokens are carried from one request to the next automatically, so nothing has to be copied by hand.\n\nEverything goes through the Gateway. A client sends Authorization: Bearer <token> and the Gateway validates it, drops the header and tells the service who is calling through X-Player-Id, X-Session-Id, X-Session-Role and X-Record-Access. No request here sets those headers: the Gateway refuses to believe a caller who names itself, which the Gateway boundary folder checks.\n\nTwo base URLs, because a request's privileges come from the door it arrived at. gatewayBaseUrl is the published port, http://127.0.0.1:8080 from your machine. internalBaseUrl is http://gateway:8001, which is not published: it serves the endpoints the contract marks internal, the ones a service calls and a client may not. Reaching it means running inside the Docker network:\n\n    docker run --rm --network pad-team-20_backend -v \"$PWD/postman:/etc/newman\" \\\n      postman/newman run player-and-session.postman_collection.json \\\n      --env-var gatewayBaseUrl=http://gateway:8000\n\nRun it from your machine instead and the story still runs, but the five internal requests cannot reach gateway:8001 and fail, along with the assertions downstream of them: scoring needs an outcome reported, and progression needs SessionCompleted delivered.\n\nWS /sessions/{id}/live cannot be part of a collection export. It is the one place a token is still checked by the service, because the client connects to it directly: POST /ws/negotiate at the Gateway returns the URL, ws://127.0.0.1:3011/sessions/<sessionId>/live, and the token goes in ?token= or Authorization. POST /internal/events/session-completed on Player takes SessionCompleted. Session no longer calls it: when a shift ends it publishes the event to the Message Broker on the topic session.completed, and the broker delivers it to the same handler that endpoint uses. The Events folder checks that the shift was counted without anyone delivering the event by hand, then delivers it twice more, once with a new eventId and once with the same one, to show that neither is paid twice.",
+    "description": "Every REST endpoint of both services, run top to bottom as one story: two players register and become friends, a team is formed, the team opens a shift, a junior mod joins and is given records and channels, one applicant is called to the door, the shift ends, and the SessionCompleted event turns the result into XP. The shift currently scores zero: Session builds the result from Moderation's decision log, and Moderation cannot record a decision until Credential knows the applicant, which waits on ApplicantInitialized being delivered. Ids and tokens are carried from one request to the next automatically, so nothing has to be copied by hand.\n\nEverything goes through the Gateway. A client sends Authorization: Bearer <token> and the Gateway validates it, drops the header and tells the service who is calling through X-Player-Id, X-Session-Id, X-Session-Role and X-Record-Access. No request here sets those headers: the Gateway refuses to believe a caller who names itself, which the Gateway boundary folder checks.\n\nThe endpoints the contract marks internal, the ones a service calls and a client may not, are refused by the Gateway, which has no internal port any more: services call each other through the Message Broker. Their five requests here go to the services themselves on the Docker backend network, at sessionServiceBaseUrl (http://session:3001) and playerServiceBaseUrl (http://player:3000), which nothing publishes. Reaching them means running inside the Docker network:\n\n    docker run --rm --network pad-team-20_backend -v \"$PWD/postman:/etc/newman\" \\\n      postman/newman run player-and-session.postman_collection.json \\\n      --env-var gatewayBaseUrl=http://gateway:8000\n\nRun it from your machine instead and the story still runs, but the five internal requests cannot reach the services and fail, along with the assertions downstream of them: scoring needs an outcome reported, and progression needs SessionCompleted delivered.\n\nWS /sessions/{id}/live cannot be part of a collection export. It is the one place a token is still checked by the service, because the client connects to it directly: POST /ws/negotiate at the Gateway returns the URL, ws://127.0.0.1:3011/sessions/<sessionId>/live, and the token goes in ?token= or Authorization. POST /internal/events/session-completed on Player takes SessionCompleted. Session no longer calls it: when a shift ends it publishes the event to the Message Broker on the topic session.completed, and the broker delivers it to the same handler that endpoint uses. The Events folder checks that the shift was counted without anyone delivering the event by hand, then delivers it twice more, once with a new eventId and once with the same one, to show that neither is paid twice.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -10,8 +10,12 @@
       "value": "http://127.0.0.1:8080"
     },
     {
-      "key": "internalBaseUrl",
-      "value": "http://gateway:8001"
+      "key": "playerServiceBaseUrl",
+      "value": "http://player:3000"
+    },
+    {
+      "key": "sessionServiceBaseUrl",
+      "value": "http://session:3001"
     },
     {
       "key": "brokerBaseUrl",
@@ -241,7 +245,14 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('200', () => pm.response.to.have.status(200));",
-                  "pm.test('is the caller', () => pm.expect(pm.response.json().playerId).to.eql(pm.collectionVariables.get('moderatorId')));"
+                  "pm.test('is the caller', () => pm.expect(pm.response.json().playerId).to.eql(pm.collectionVariables.get('moderatorId')));",
+                  "// Changes without passing the Gateway (by event, or as the shift runs), so",
+                  "// Player and Session mark it no-store and the Gateway's cache never keeps it.",
+                  "// Only a 200 could be kept at all: an error never is.",
+                  "if (pm.response.code === 200) pm.test('never cached: Cache-Control no-store, X-Cache MISS', () => {",
+                  "  pm.expect(pm.response.headers.get('Cache-Control') || '').to.include('no-store');",
+                  "  pm.expect(pm.response.headers.get('X-Cache')).to.eql('MISS');",
+                  "});"
                 ]
               }
             }
@@ -324,6 +335,13 @@
                   "pm.test('starts at level 1 with no shifts', () => {",
                   "  pm.expect(body.level).to.eql(1);",
                   "  pm.expect(body.completedShifts).to.eql(0);",
+                  "});",
+                  "// Changes without passing the Gateway (by event, or as the shift runs), so",
+                  "// Player and Session mark it no-store and the Gateway's cache never keeps it.",
+                  "// Only a 200 could be kept at all: an error never is.",
+                  "if (pm.response.code === 200) pm.test('never cached: Cache-Control no-store, X-Cache MISS', () => {",
+                  "  pm.expect(pm.response.headers.get('Cache-Control') || '').to.include('no-store');",
+                  "  pm.expect(pm.response.headers.get('X-Cache')).to.eql('MISS');",
                   "});"
                 ]
               }
@@ -454,6 +472,13 @@
                   "  pm.expect(friends).to.have.lengthOf(1);",
                   "  pm.expect(friends[0].status).to.eql('accepted');",
                   "  pm.expect(friends[0].playerId).to.eql(pm.collectionVariables.get('juniorId'));",
+                  "});",
+                  "// Changes without passing the Gateway (by event, or as the shift runs), so",
+                  "// Player and Session mark it no-store and the Gateway's cache never keeps it.",
+                  "// Only a 200 could be kept at all: an error never is.",
+                  "if (pm.response.code === 200) pm.test('never cached: Cache-Control no-store, X-Cache MISS', () => {",
+                  "  pm.expect(pm.response.headers.get('Cache-Control') || '').to.include('no-store');",
+                  "  pm.expect(pm.response.headers.get('X-Cache')).to.eql('MISS');",
                   "});"
                 ]
               }
@@ -645,12 +670,11 @@
               }
             ],
             "url": {
-              "raw": "{{internalBaseUrl}}/session/sessions",
+              "raw": "{{sessionServiceBaseUrl}}/sessions",
               "host": [
-                "{{internalBaseUrl}}"
+                "{{sessionServiceBaseUrl}}"
               ],
               "path": [
-                "session",
                 "sessions"
               ]
             },
@@ -866,7 +890,17 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('202', () => pm.response.to.have.status(202));",
-                  "pm.collectionVariables.set('applicantId', pm.response.json().applicantId);"
+                  "// The applicant is created by a saga. Session answers its id once the saga has",
+                  "// completed, or null while it is still on the way: then Current applicant waits",
+                  "// at the door.",
+                  "const called = pm.response.json().applicantId;",
+                  "pm.test('an applicant id, or null while its saga runs', () => {",
+                  "  if (called !== null) pm.expect(called).to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.collectionVariables.set('applicantId', called || '');",
+                  "pm.collectionVariables.set('doorReads', 0);",
+                  "// Only a 202 without an id leaves a saga to wait for.",
+                  "pm.collectionVariables.set('sagaRunning', pm.response.code === 202 && !called ? 'yes' : '');"
                 ]
               }
             }
@@ -902,7 +936,29 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('200', () => pm.response.to.have.status(200));",
-                  "pm.test('is the one just called', () => pm.expect(pm.response.json().applicantId).to.eql(pm.collectionVariables.get('applicantId')));"
+                  "// Changes without passing the Gateway (by event, or as the shift runs), so",
+                  "// Player and Session mark it no-store and the Gateway's cache never keeps it.",
+                  "// Only a 200 could be kept at all: an error never is.",
+                  "if (pm.response.code === 200) pm.test('never cached: Cache-Control no-store, X-Cache MISS', () => {",
+                  "  pm.expect(pm.response.headers.get('Cache-Control') || '').to.include('no-store');",
+                  "  pm.expect(pm.response.headers.get('X-Cache')).to.eql('MISS');",
+                  "});",
+                  "const v = pm.collectionVariables;",
+                  "const atDoor = pm.response.code === 200 ? pm.response.json().applicantId : null;",
+                  "const reads = Number(v.get('doorReads') || 0) + 1;",
+                  "v.set('doorReads', reads);",
+                  "// Wait only while Next applicant left a saga running and the door is still empty:",
+                  "// a failed request, or one that never started a saga, has nothing to wait for.",
+                  "if (v.get('sagaRunning') === 'yes' && pm.response.code === 200 && !atDoor && reads < 30) {",
+                  "  // Session reads the saga about once a second: read the door again in a second.",
+                  "  setTimeout(() => {}, 1000);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.test('an applicant is at the door', () => pm.expect(atDoor).to.be.a('string').and.not.empty);",
+                  "  const called = v.get('applicantId');",
+                  "  pm.test('the one just called, when Session already named it', () => { if (called) pm.expect(atDoor).to.eql(called); });",
+                  "  v.set('applicantId', atDoor);",
+                  "}"
                 ]
               }
             }
@@ -919,12 +975,11 @@
               }
             ],
             "url": {
-              "raw": "{{internalBaseUrl}}/session/sessions/{{sessionId}}/outcomes",
+              "raw": "{{sessionServiceBaseUrl}}/sessions/{{sessionId}}/outcomes",
               "host": [
-                "{{internalBaseUrl}}"
+                "{{sessionServiceBaseUrl}}"
               ],
               "path": [
-                "session",
                 "sessions",
                 "{{sessionId}}",
                 "outcomes"
@@ -980,6 +1035,13 @@
                   "pm.test('one application processed, score moved', () => {",
                   "  pm.expect(body.applicationsProcessed).to.eql(1);",
                   "  pm.expect(body.score).to.eql(10);",
+                  "});",
+                  "// Changes without passing the Gateway (by event, or as the shift runs), so",
+                  "// Player and Session mark it no-store and the Gateway's cache never keeps it.",
+                  "// Only a 200 could be kept at all: an error never is.",
+                  "if (pm.response.code === 200) pm.test('never cached: Cache-Control no-store, X-Cache MISS', () => {",
+                  "  pm.expect(pm.response.headers.get('Cache-Control') || '').to.include('no-store');",
+                  "  pm.expect(pm.response.headers.get('X-Cache')).to.eql('MISS');",
                   "});"
                 ]
               }
@@ -992,12 +1054,11 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{internalBaseUrl}}/session/sessions/{{sessionId}}/access-check?playerId={{juniorId}}&channel=enrollment-check",
+              "raw": "{{sessionServiceBaseUrl}}/sessions/{{sessionId}}/access-check?playerId={{juniorId}}&channel=enrollment-check",
               "host": [
-                "{{internalBaseUrl}}"
+                "{{sessionServiceBaseUrl}}"
               ],
               "path": [
-                "session",
                 "sessions",
                 "{{sessionId}}",
                 "access-check"
@@ -1168,12 +1229,11 @@
               }
             ],
             "url": {
-              "raw": "{{internalBaseUrl}}/player/internal/events/session-completed",
+              "raw": "{{playerServiceBaseUrl}}/internal/events/session-completed",
               "host": [
-                "{{internalBaseUrl}}"
+                "{{playerServiceBaseUrl}}"
               ],
               "path": [
-                "player",
                 "internal",
                 "events",
                 "session-completed"
@@ -1259,12 +1319,11 @@
               }
             ],
             "url": {
-              "raw": "{{internalBaseUrl}}/player/internal/events/session-completed",
+              "raw": "{{playerServiceBaseUrl}}/internal/events/session-completed",
               "host": [
-                "{{internalBaseUrl}}"
+                "{{playerServiceBaseUrl}}"
               ],
               "path": [
-                "player",
                 "internal",
                 "events",
                 "session-completed"
@@ -1522,7 +1581,9 @@
                   "const reply = pm.response.json();",
                   "// 200 means the broker carried the message. How the request itself",
                   "// went is the reply's own status, which is why it is in the body.",
-                  "pm.test('Applicant answered 201', () => pm.expect(reply.status).to.eql(201));",
+                  "// Since Lab 5 Applicant creates the applicant by saga: 201 when the saga completed",
+                  "// in time, 202 {applicantId, statusPath} while it still runs.",
+                  "pm.test('Applicant answered 201, or 202 while its saga runs', () => pm.expect(reply.status).to.be.oneOf([201, 202]));",
                   "pm.test('with an applicant id', () => {",
                   "  pm.expect(reply.payload).to.have.property('applicantId');",
                   "});",
@@ -1835,6 +1896,85 @@
               }
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "Ids that are not UUIDs",
+      "description": "An id in the path that is not a UUID is refused before anything is read: 400 INVALID_ID, never a 500 from the database.",
+      "item": [
+        {
+          "name": "Player: a player id that is not a UUID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('400', () => pm.response.to.have.status(400));",
+                  "pm.test('INVALID_ID, not a 500 from the database', () => pm.expect(pm.response.json().error).to.eql('INVALID_ID'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{moderatorToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{gatewayBaseUrl}}/player/players/not-a-uuid",
+              "host": [
+                "{{gatewayBaseUrl}}"
+              ],
+              "path": [
+                "player",
+                "players",
+                "not-a-uuid"
+              ]
+            },
+            "description": "Player checks every id in the path."
+          }
+        },
+        {
+          "name": "Session: a session id that is not a UUID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('400', () => pm.response.to.have.status(400));",
+                  "pm.test('INVALID_ID, not a 500 from the database', () => pm.expect(pm.response.json().error).to.eql('INVALID_ID'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{juniorToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{gatewayBaseUrl}}/session/sessions/not-a-uuid/join",
+              "host": [
+                "{{gatewayBaseUrl}}"
+              ],
+              "path": [
+                "session",
+                "sessions",
+                "not-a-uuid",
+                "join"
+              ]
+            },
+            "description": "Session checks every id in the path since 5.0.0; before, this was a 500."
+          }
         }
       ]
     },
